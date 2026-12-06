@@ -1456,7 +1456,9 @@ def _gather_kv_rows_stored(kv: mx.array, indices: mx.array) -> mx.array:
     if batch == 1:
         rows = mx.take(kv, flat[0], axis=2)
     else:
-        rows = mx.stack([mx.take(kv[b], flat[b], axis=1) for b in range(batch)])
+        # One batched gather: indexing a row (kv[b]) of a cache view cut from a
+        # wider bank copies that row's whole bank before the take.
+        rows = mx.take_along_axis(kv, flat[:, None, :, None], axis=2)
     if indices.ndim == 2:
         return rows
     per_query, width = indices.shape[1], indices.shape[2]

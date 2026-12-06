@@ -29,6 +29,8 @@ BITS = 8
 # budget 8 / ratio 2: every row holds more than 4 complete blocks, so the
 # batched rows kernel takes the step.
 PREFIXES = (12, 23, 14)
+# A batch cache's K/V is a view of its first VIEW_TOKENS of BANK_TOKENS columns.
+BANK_TOKENS, VIEW_TOKENS = 4096, 4000
 
 
 @pytest.fixture(autouse=True)
@@ -162,6 +164,26 @@ def test_gather_kv_rows_of_packed_rows_dequantizes_only_the_selection():
     assert mx.array_equal(
         packed[..., :9, :].dequantize(), packed.dequantize()[..., :9, :]
     ).item()
+
+
+def test_batched_gather_of_a_bank_view_copies_no_row():
+    with mx.stream(mx.cpu):
+        bank = mx.quantize(
+            mx.zeros((3, 2, BANK_TOKENS, 64), dtype=mx.bfloat16),
+            group_size=GROUP_SIZE,
+            bits=BITS,
+        )
+        view = qsa_fast.PackedKV(
+            tuple(part[..., :VIEW_TOKENS, :] for part in bank), GROUP_SIZE, BITS
+        )
+        indices = mx.array([[0, VIEW_TOKENS - 1], [1, 2], [7, 8]])
+        mx.eval(bank, indices)
+        mx.synchronize()
+        mx.reset_peak_memory()
+        base = mx.get_active_memory()
+        mx.eval(qsa_fast._gather_kv_rows(view, indices))
+        mx.synchronize()
+        assert mx.get_peak_memory() - base < bank[0][0].nbytes
 
 
 @pytest.mark.parametrize(
