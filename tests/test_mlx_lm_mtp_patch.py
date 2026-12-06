@@ -5446,6 +5446,8 @@ def test_multi_request_mtp_or_singleton_only_matches_standard(
         host = getattr(
             model, "_language_model", getattr(model, "language_model", model)
         )
+        # Keep the batched verify covered past the adapter's production row cap.
+        host._omlx_mtp_max_batch_rows = batch_size
         prompts = [
             [3, 4, 5, 6, 7],
             [3, 6, 7, 8, 4, 5, 6],
@@ -6170,14 +6172,19 @@ def test_unsupported_adapter_remains_singleton_only(monkeypatch):
     assert bg._is_mtp_eligible(batch)
 
 
+@pytest.mark.parametrize(
+    "gate", [("_omlx_mtp_multi_request", False), ("_omlx_mtp_max_batch_rows", 1)]
+)
 @pytest.mark.parametrize("late_join", [False, True])
-def test_singleton_only_model_decodes_multirow_without_mtp(monkeypatch, late_join):
+def test_singleton_only_model_decodes_multirow_without_mtp(
+    monkeypatch, late_join, gate
+):
     active = mlx_lm_mtp.is_mtp_active()
     mlx_lm_mtp.set_mtp_active(True)
     monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
     try:
         model = CountingModel()
-        model._omlx_mtp_multi_request = False
+        setattr(model, *gate)
         singleton_uids = []
         singleton_next = bg._mtp_next
 

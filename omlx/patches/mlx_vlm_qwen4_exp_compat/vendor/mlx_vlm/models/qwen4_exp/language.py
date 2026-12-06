@@ -5718,6 +5718,12 @@ class Qwen4ExpMTPModule(nn.Module):
 class LanguageModel(Qwen3_5LanguageModel):
     _omlx_mtp_multi_request = True
     _omlx_mtp_batch_rollback = True
+    # Batched verify loses to plain batched decode from 2 rows (M3 Max, main:
+    # agents4_4k 169 vs 179 t/s, step64k_3 31.0 vs 22.9 s; each extra row
+    # adds ~8 unique experts, so the depth-1 byte roof is 1.20x at 2 rows,
+    # ~1.04x at the efficiency the singleton reaches), so
+    # batches decode plainly and a drained row regains singleton MTP (#5952).
+    _omlx_mtp_max_batch_rows = 1
     # Lightning MTP verify rows reproduce one-row decode arithmetic, so
     # greedy MTP output equals MTP-off output (batch_generator._row_exact_verify).
     _omlx_mtp_row_exact_verify = True
