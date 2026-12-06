@@ -5031,6 +5031,8 @@ class Scheduler:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
                     )
+                if rest == 0:
+                    Scheduler._announce_waiting_first_chunk(self)
                 mx.eval([c.state for c in prompt_cache])
                 input_arr = input_arr[:, n_to_process:]
                 if embeds_array is not None:
@@ -7255,6 +7257,37 @@ class Scheduler:
         if engram_prefetch is not None:
             engram_prefetch(tokens[:, :first_n], tokens[:, :0], cache=cache)
 
+    def _announce_waiting_first_chunk(self) -> None:
+        """Announce the next waiting prompt's first chunk while this prompt's last chunk runs.
+
+        Its cached prefix is looked up, not restored; a wrong guess still warms the rows' pages.
+        """
+        if not self.waiting or self.block_aware_cache is None or not self._qwen4_ple_gathers_ahead():
+            return
+        request = self.waiting[0]
+        prompt = request.prompt_token_ids
+        if request.vlm_image_hash or len(prompt) < 2:
+            return
+        _blocks, rest = self.block_aware_cache.paged_cache.find_shared_prefix(
+            prompt,
+            extra_keys=request.vlm_extra_keys_for_cache,
+            extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
+            extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
+        )
+        start = len(prompt) - len(rest)
+        if start >= len(prompt) - 1:
+            return
+        block_size = self.config.paged_cache_block_size
+        boundary_enabled = (
+            block_size > 0
+            and self._detect_boundary_snapshot_need()
+            and not self._model_has_unreconstructible_cache()
+        )
+        with mx.stream(self._stream):
+            tokens = mx.array(prompt[start:-1])[None]
+            Scheduler._announce_first_prefill_chunk(self, tokens, start, boundary_enabled, block_size, None, None, request)
+        logger.info("PLE first chunk of waiting %s announced from cached=%d", request.request_id, start)
+
     def attach_prefill_helper(self, session: Any) -> None:
         """Use a Prefill Accelerator session, or stop using one with None.
 
@@ -7914,6 +7947,8 @@ class Scheduler:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
             )
+        if remaining == 0:
+            Scheduler._announce_waiting_first_chunk(self)
         mx.eval([c.state for c in state.cache])
 
     def _forward_packed_prefill(self, plans: list[_PrefillChunkPlan]) -> None:
