@@ -4824,7 +4824,7 @@ class Scheduler:
         reserve_tokens = _cache_base_sizes(prompt_cache) + n_tokens
         self._reserve_qsa_index_capacity(prompt_cache, reserve_tokens)
 
-        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache)
+        Scheduler._announce_first_prefill_chunk(self, input_arr, base_size, boundary_enabled, block_size, embeds_array, prompt_cache, request)
 
         def _chunk_route(n_tokens: int, cache_tokens: int) -> bool:
             # Price the exact chunk execution will run: the shared
@@ -7234,8 +7234,12 @@ class Scheduler:
         )
         return state
 
-    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None) -> None:
-        """Let gather-ahead models start on the first chunk before the loop reaches it (empty current chunk)."""
+    def _announce_first_prefill_chunk(self, tokens, base_size, boundary_enabled, block_size, embeds_array, cache=None, request=None) -> None:
+        """Let gather-ahead models start on the first chunk before the loop reaches it.
+
+        The forward hashes the first chunk's n-grams against the prompt tokens already in
+        the cache, so a notice without them gathers rows nobody uses.
+        """
         prefetch = getattr(self.model, "prefetch_ple", None)
         engram_prefetch = getattr(self.model, "prefetch_engram", None)
         if (prefetch is None and engram_prefetch is None) or embeds_array is not None or tokens.shape[1] == 0:
@@ -7245,7 +7249,9 @@ class Scheduler:
             self._prefill_step_size_for_progress(0, remaining), remaining, base_size, boundary_enabled, block_size
         )
         if prefetch is not None:
-            prefetch(tokens[:, :first_n], tokens[:, :0])
+            prefix_ids = request.prompt_token_ids[:base_size] if request is not None and base_size > 0 else ()
+            current = mx.array(prefix_ids, dtype=tokens.dtype)[None] if len(prefix_ids) else tokens[:, :0]
+            prefetch(tokens[:, :first_n], current)
         if engram_prefetch is not None:
             engram_prefetch(tokens[:, :first_n], tokens[:, :0], cache=cache)
 
@@ -7585,7 +7591,7 @@ class Scheduler:
             if guarded:
                 Scheduler._clear_cache(self)
                 if state.helper is None:
-                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache)
+                    Scheduler._announce_first_prefill_chunk(self, state.tokens_remaining, state.base_size, state.boundary_enabled, state.block_size, None, state.cache, state.request)
             # Known horizon: size the QSA indexer once instead of doubling
             # mid-prefill (see _reserve_qsa_index_capacity).
             self._reserve_qsa_index_capacity(
