@@ -285,6 +285,8 @@ def _canonicalize_layer_cache_types(
         "BatchTurboQuantKVCache": "TurboQuantKVCache",
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
+        # Packed QSA caches store dense K/V blocks, the float QSA layout.
+        "QSAQuantizedKVCache": "QSAKVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)

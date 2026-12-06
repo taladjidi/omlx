@@ -207,6 +207,35 @@ def _kernel(name, inputs, outputs, source, header="", contiguous=True):
     return kernel
 
 
+def _dequantized_selection(
+    keys: qsa_fast.PackedKV,
+    values: qsa_fast.PackedKV,
+    tokens: mx.array,
+    paddings: list[int],
+) -> tuple[mx.array, mx.array, mx.array, list[int]]:
+    """Dense copies of the packed K/V rows each query row selected.
+
+    ``tokens`` ``[B * L, S]`` holds row-relative token ids. Returns K/V
+    ``[B, KVH, L * S, D]`` (query row ``l`` of sequence ``b`` owns columns
+    ``l * S`` up to ``l * S + S``), the token lists addressing them and zero
+    paddings, so the attend kernel reads exactly the dequantized rows it would
+    read from a dense cache. Unused list entries are 0, a valid column.
+    """
+    batch = len(paddings)
+    rows, selected = tokens.shape
+    width = rows // batch * selected
+    columns = tokens.reshape(batch, width) + mx.array(paddings, dtype=mx.int32)[:, None]
+    # Materialized: the attend kernel walks ``tokens`` as a dense [rows, S]
+    # buffer, which a broadcast tile is not.
+    local = mx.arange(rows * selected, dtype=mx.int32) % width
+    return (
+        qsa_fast._gather_kv_rows(keys, columns),
+        qsa_fast._gather_kv_rows(values, columns),
+        local.reshape(rows, selected),
+        [0] * batch,
+    )
+
+
 def batched_rows_attention(
     index_queries: mx.array,
     pooled: mx.array,
@@ -306,6 +335,10 @@ def batched_rows_attention(
         block_topk * compress_ratio + k - b * compress_ratio
         for b, k in zip(blocks, key_lens)
     ]
+    if isinstance(keys, qsa_fast.PackedKV):
+        keys, values, tokens, paddings = _dequantized_selection(
+            keys, values, tokens, paddings
+        )
 
     slots = rows * heads * _PARTS
     po, pm, ps = _kernel(
