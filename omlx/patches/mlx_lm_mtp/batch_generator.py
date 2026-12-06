@@ -727,6 +727,24 @@ def _model_supports_batch_mtp(model: Any) -> bool:
     )
 
 
+def _batch_mtp_max_rows(model: Any) -> float:
+    """Rows a model's batched verify still beats plain batched decode at.
+
+    Adapters whose verify block costs more than it returns declare
+    ``_omlx_mtp_max_batch_rows``; wider batches decode without MTP and
+    regain singleton MTP when they drain to one row.
+    """
+    for host in (
+        model,
+        getattr(model, "_language_model", None),
+        getattr(model, "language_model", None),
+    ):
+        rows = getattr(host, "_omlx_mtp_max_batch_rows", None)
+        if rows is not None:
+            return rows
+    return math.inf
+
+
 def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
     if not _mtp_common_eligible(gen_batch):
         return False
@@ -735,6 +753,8 @@ def _is_mtp_batch_eligible(gen_batch: Any) -> bool:
         return False
     uids = getattr(gen_batch, "uids", None)
     if uids is None or len(uids) <= 1:
+        return False
+    if len(uids) > _batch_mtp_max_rows(model):
         return False
     if _has_grammar_processors(gen_batch):
         return False
@@ -771,6 +791,11 @@ def _ineligibility_reason(gen_batch: Any) -> str:
     if len(uids) != 1:
         if not _model_supports_batch_mtp(gen_batch.model):
             return "this model supports single-request Lightning MTP only"
+        if len(uids) > _batch_mtp_max_rows(gen_batch.model):
+            return (
+                "batched verify loses to plain decode above "
+                f"{_batch_mtp_max_rows(gen_batch.model)} row(s) on this model"
+            )
         if _has_grammar_processors(gen_batch):
             return "grammar-constrained decoding is single-request only"
         if not _allows_new_mtp_activation(gen_batch, "_omlx_mtp_batch_state"):
