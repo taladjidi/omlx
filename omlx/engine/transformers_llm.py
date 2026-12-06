@@ -69,6 +69,7 @@ from ..output_collector import RequestOutputCollector
 from ..prefill_boundaries import clamp_prefill_chunk_to_boundary
 from ..request import Request, RequestOutput, SamplingParams
 from ..scheduler import (
+    CACHE_PROBE_SEQS,
     Scheduler,
     SchedulerConfig,
     _BoundarySnapshotProvider,
@@ -556,7 +557,9 @@ class _TorchRunner:
         self._incoming: deque[_Sequence] = deque()
         self._active: deque[_Sequence] = deque()
         self._aborts: set[str] = set()
-        self._recent_stores: deque[list[int]] = deque(maxlen=4)
+        self._recent_stores: deque[list[int]] = deque(
+            maxlen=CACHE_PROBE_SEQS
+        )
 
     def has_work(self) -> bool:
         return bool(self._incoming or self._active or self._aborts)

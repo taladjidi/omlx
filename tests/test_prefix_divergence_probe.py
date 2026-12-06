@@ -7,9 +7,10 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
-from omlx.scheduler import CACHE_PROBE_SEQS, Scheduler
+from omlx.scheduler import CACHE_PROBE_SEQS, PREFIX_COMPARE_CHUNK, Scheduler
 
 
 class _FakeTokenizer:
@@ -61,6 +62,22 @@ class TestCommonPrefixLen:
     def test_list_vs_int32_array(self, a, b, expected):
         assert Scheduler._common_prefix_len(a, array("i", b)) == expected
         assert Scheduler._common_prefix_len(array("i", a), array("i", b)) == expected
+
+
+class TestCommonPrefixLenInputs:
+    def test_numpy_and_tuple(self):
+        assert Scheduler._common_prefix_len(np.array([1, 2, 3]), (1, 2, 4)) == 2
+        assert Scheduler._common_prefix_len((1, 2), np.array([1, 2, 3])) == 2
+
+    @pytest.mark.parametrize("idx", [PREFIX_COMPARE_CHUNK - 1, PREFIX_COMPARE_CHUNK,
+                                     PREFIX_COMPARE_CHUNK + 1])
+    def test_mismatch_around_chunk_boundary(self, idx):
+        n = 2 * PREFIX_COMPARE_CHUNK + 5
+        a = list(range(n))
+        b = array("i", a)
+        b[idx] = -1
+        assert Scheduler._common_prefix_len(a, b) == idx
+        assert Scheduler._common_prefix_len(a, a) == n
 
 
 class TestDivergenceProbe:
