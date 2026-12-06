@@ -3597,13 +3597,17 @@ class _SafeTensorMMap:
         item_size = np.dtype(np_type).itemsize
         if len(shape) != 2 or end - start != math.prod(shape) * item_size:
             raise ValueError(f"Invalid sparse PLE tensor layout for {key}")
+        if self._data_start + end > self._native.size:
+            raise ValueError(
+                f"Truncated sparse PLE tensor {key} in {self.path}: needs "
+                f"{self._data_start + end} bytes, file has {self._native.size}"
+            )
         return self._data_start + start, shape[1] * item_size
 
     @staticmethod
     def to_mx(copied: np.ndarray, dtype: str) -> mx.array:
         if dtype == "BF16":
-            values = (copied.astype(np.uint32) << np.uint32(16)).view(np.float32)
-            return mx.array(values).astype(mx.bfloat16)
+            return mx.array(copied).view(mx.bfloat16)
         if dtype == "F8_E4M3":
             return mx.from_fp8(mx.array(copied), dtype=mx.bfloat16)
         return mx.array(copied)
@@ -3875,12 +3879,14 @@ class DiskBackedShardedEmbedding(nn.Module):
         with self._prefetch_lock:
             if self._prefetch_closed:
                 raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
-            files, file_ids, bases, widths, views, bits, group_size = self._device_rows()
+            (
+                files, file_ids, bases, widths, views, bits, group_size,
+                ends, starts, width_column,
+            ) = self._device_rows()
         flat = indices.reshape(-1).astype(mx.int64)
-        ends = mx.array(self.shard_offsets[1:], dtype=mx.int64)
         shard = (flat[:, None] >= ends).sum(-1)
-        local = flat - mx.array(self.shard_offsets[:-1], dtype=mx.int64)[shard]
-        offsets = bases[:, shard] + local * mx.array(widths, dtype=mx.int64)[:, None]
+        local = flat - starts[shard]
+        offsets = bases[:, shard] + local * width_column
         raw = _ple_rows.gather(files, file_ids[:, shard], offsets, widths)
         arrays = [
             mx.from_fp8(rows, dtype=mx.bfloat16) if view is None else rows.view(view)
@@ -3920,15 +3926,20 @@ class DiskBackedShardedEmbedding(nn.Module):
             families, dtypes, bits, group_size = plan[4:]
             table = self._native_rows()
             views = {"U32": mx.uint32, "BF16": mx.bfloat16, "F16": mx.float16, "F32": mx.float32}
+            widths = [int(width) for width in table.widths[families, 0]]
             layout = (
                 table.files,
                 mx.array(table.file_ids[families]),
                 mx.array(table.bases[families]),
-                [int(width) for width in table.widths[families, 0]],
+                widths,
                 [views.get(dtypes[family]) for family in families],
                 bits,
                 group_size,
+                mx.array(self.shard_offsets[1:], dtype=mx.int64),
+                mx.array(self.shard_offsets[:-1], dtype=mx.int64),
+                mx.array(widths, dtype=mx.int64)[:, None],
             )
+            mx.eval(layout[1:3] + layout[7:])
         self.__dict__["_device_layout"] = layout
         return layout
 
