@@ -24,6 +24,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from omlx.custom_kernels.quant_matmul.fast import _ext as _quant_ext
 from omlx.memory_monitor import qwen4_gathered_prefill_route
 from omlx.memory_monitor import (
     qwen4_text_mrope_broadcast as _broadcast_text_mrope_position_ids,
@@ -3867,6 +3868,9 @@ class _SafeTensorMMap:
                 self._close_resources()
 
 
+_ple_rows = getattr(_quant_ext, "ple_rows", None)
+
+
 class DiskBackedShardedEmbedding(nn.Module):
     """The 128-way dense or oQ-affine PLE table, gathered from SSD mmap."""
 
@@ -4315,6 +4319,62 @@ class DiskBackedShardedEmbedding(nn.Module):
                 raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
             return self._gather_owned(host, tuple(shape), small=True)
 
+    def gathers_on_device(self, rows: int) -> bool:
+        """Whether ``gather_device`` serves a gather of ``rows`` rows."""
+        return rows <= _PLE_SMALL_GATHER_ROWS and self._device_rows() is not None
+
+    def gather_device(self, indices: mx.array) -> mx.array:
+        """Rows for ``indices`` without reading the indices on the host.
+
+        The row byte offsets are computed on the device and the rows are
+        copied on a CPU stream when the graph runs, so building the forward
+        does not wait for the step that produced the indices."""
+        self._require_owner()
+        with self._prefetch_lock:
+            if self._prefetch_closed:
+                raise RuntimeError("SSD-backed Qwen4 PLE embedding is closed")
+            files, file_ids, bases, widths, views, bits, group_size = self._device_rows()
+        flat = indices.reshape(-1).astype(mx.int64)
+        ends = mx.array(self.shard_offsets[1:], dtype=mx.int64)
+        shard = (flat[:, None] >= ends).sum(-1)
+        local = flat - mx.array(self.shard_offsets[:-1], dtype=mx.int64)[shard]
+        offsets = bases[:, shard] + local * mx.array(widths, dtype=mx.int64)[:, None]
+        raw = _ple_rows.gather(files, file_ids[:, shard], offsets, widths)
+        arrays = [
+            mx.from_fp8(rows, dtype=mx.bfloat16) if view is None else rows.view(view)
+            for rows, view in zip(raw, views)
+        ]
+        return self._decode_rows(arrays, bits, group_size, indices.shape)
+
+    def _device_rows(self):
+        """Mapped files and per-family row tables for ``gather_device``; None
+        without the native gather or when shards differ in dtype or bits."""
+        if "_device_layout" in self.__dict__:
+            return self.__dict__["_device_layout"]
+        layout = None
+        plan = self._plan(np.asarray(self.shard_offsets[:-1], dtype=np.int64))
+        if _ple_rows is not None and plan is not None:
+            families, dtypes, bits, group_size = plan[4:]
+            readers = list(self._readers.values())
+            file_ids, bases, widths = [], [], []
+            for family in families:
+                family_readers, reader_ids, family_bases, family_widths = self._row_table(family)
+                file_ids.append([readers.index(family_readers[i]) for i in reader_ids.tolist()])
+                bases.append(family_bases)
+                widths.append(int(family_widths[0]))
+            views = {"U32": mx.uint32, "BF16": mx.bfloat16, "F16": mx.float16, "F32": mx.float32}
+            layout = (
+                [_ple_rows.open(str(reader.path)) for reader in readers],
+                mx.array(file_ids, dtype=mx.int32),
+                mx.array(np.stack(bases)),
+                widths,
+                [views.get(dtypes[family]) for family in families],
+                bits,
+                group_size,
+            )
+        self.__dict__["_device_layout"] = layout
+        return layout
+
     def _call_owned(self, indices):
         return self._gather_owned(self._host_indices(indices), indices.shape)
 
@@ -4340,6 +4400,9 @@ class DiskBackedShardedEmbedding(nn.Module):
         self.rows_read = int(host.size)
         arrays = [_SafeTensorMMap.to_mx(buffers[family], dtypes[family]) for family in families]
         self.last_uploads = len(arrays)
+        return self._decode_rows(arrays, bits, group_size, shape)
+
+    def _decode_rows(self, arrays, bits, group_size, shape):
         values = arrays[0]
         if bits is not None:
             values = mx.dequantize(
@@ -4409,6 +4472,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 self._readers.clear()
                 self._tensor_readers.clear()
                 self._shard_specs.clear()
+                self.__dict__.pop("_device_layout", None)
             return
         with self._prefetch_lock:
             if not self._prefetch_closed:
@@ -4422,6 +4486,7 @@ class DiskBackedShardedEmbedding(nn.Module):
             self._readers.clear()
             self._tensor_readers.clear()
             self._shard_specs.clear()
+            self.__dict__.pop("_device_layout", None)
 
     @property
     def _prefix(self):
@@ -5094,12 +5159,21 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         Evaluated here, before the first layer is queued, the token ids and
         the previous token window are ready when this layer reads them,
         instead of waiting for the layers queued in between."""
-        if not hasattr(self.ngram_embedding, "gather_host"):
+        if not self._reads_host_ids(input_ids):
             return
         if cache is not None and cache[3] is not None:
             mx.async_eval(input_ids, cache[3])
         else:
             mx.async_eval(input_ids)
+
+    def _reads_host_ids(self, input_ids: mx.array) -> bool:
+        table = self.ngram_embedding
+        if not hasattr(table, "gather_host"):
+            return False
+        return not (
+            isinstance(table, DiskBackedShardedEmbedding)
+            and table.gathers_on_device(input_ids.size * self.ngram_heads)
+        )
 
     def _host_previous_context(self, tokens: np.ndarray, cache) -> np.ndarray:
         """The previous ``context_len`` tokens on the host."""
@@ -5141,7 +5215,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         prefetch(self._ngram_indices(history, next_ids.shape[1]))
 
     def __call__(self, input_ids: mx.array, cache: Optional[ArraysCache]):
-        if hasattr(self.ngram_embedding, "gather_host"):
+        if self._reads_host_ids(input_ids):
             return self._call_host(input_ids, cache)
         input_ids = input_ids.astype(mx.int64)
         previous_context = self._previous_context(input_ids, cache)
@@ -5153,6 +5227,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         ngram_ids = self._ngram_indices(token_history, input_ids.shape[1])
         if type(self.ngram_embedding) is ShardedEmbedding:
             embeddings = self.ngram_embedding(ngram_ids, self._head_row_ranges)
+        elif isinstance(self.ngram_embedding, DiskBackedShardedEmbedding):
+            embeddings = self.ngram_embedding.gather_device(ngram_ids)
         else:
             embeddings = self.ngram_embedding(ngram_ids)
         return embeddings.reshape(*embeddings.shape[:-2], -1)
