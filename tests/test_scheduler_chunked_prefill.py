@@ -1644,6 +1644,36 @@ def test_external_prefill_announces_the_next_chunk_to_the_model():
     assert model.seen == [([10, 11, 12, 13], []), ([14, 15, 16, 17], [10, 11, 12, 13]), ([18, 19], [14, 15, 16, 17])]
 
 
+def test_external_prefill_first_notice_carries_the_cached_prefix():
+    """On a cache hit the first-chunk notice passes the cached prompt tokens, which the
+    forward hashes the first chunk's n-grams against; an empty history would gather other rows."""
+    import types
+
+    class LookaheadModel(_RecordingModel):
+        def __init__(self):
+            super().__init__("vlm")
+            self.seen = []
+
+        def prefetch_ple(self, next_ids, current_ids):
+            self.seen.append((next_ids.tolist()[0], current_ids.tolist()[0]))
+
+    model = LookaheadModel()
+    tokenizer = MagicMock()
+    tokenizer.eos_token_id = 2
+    scheduler = Scheduler(
+        model=model,
+        tokenizer=tokenizer,
+        config=SchedulerConfig(prefill_step_size=4, paged_cache_block_size=0),
+    )
+    request = _make_request("lookahead-cached", n_tokens=15)
+    request.cached_tokens = 4
+    tokens = request.prompt_token_ids[4:]  # 10 prefill tokens after the cached 0..3
+    cache = [types.SimpleNamespace(state=mx.array([0]))]
+    with patch("omlx.scheduler._sync_and_clear_cache"):
+        scheduler._do_external_prefill(request, tokens, cache)
+    assert model.seen[0] == ([4, 5, 6, 7], [0, 1, 2, 3])
+
+
 def test_external_prefill_announces_engram_next_chunk_to_the_model():
     """Engram lookahead is told every chunk's successor, and the final chunk
     still gets an empty successor so its carry can be activated."""
