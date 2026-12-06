@@ -8,13 +8,15 @@ import contextlib
 import dataclasses
 import functools
 import importlib
+from collections import Counter
 
 import mlx.core as mx
 import pytest
 
 from omlx import memory_monitor
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
-from omlx.scheduler import Scheduler
+from omlx.cache.type_registry import CacheTypeRegistry
+from omlx.scheduler import Scheduler, _extend_cache_layer, _patched_merge_caches
 
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
@@ -74,7 +76,7 @@ def _oracle_appends(monkeypatch):
 
 
 def _as_method(fn):
-    return lambda self, *args: fn(self, *args)
+    return lambda self, *args, **kwargs: fn(self, *args, **kwargs)
 
 
 def _float_twin(packed):
@@ -85,15 +87,34 @@ def _float_twin(packed):
     return twin
 
 
-def _packed_rows(attention, config, prefixes, seed=7):
+def _float_rows(attention, config, prefixes, seed=7):
     mx.random.seed(seed)
     rows = []
     for length in prefixes:
         row = language.QSAKVCache()
         x = mx.random.normal((1, length, config.hidden_size))
         mx.eval(attention(x, mask="causal", cache=row))
-        rows.append(row.to_quantized(group_size=GROUP_SIZE, bits=BITS))
+        rows.append(row)
     return rows
+
+
+def _packed_rows(attention, config, prefixes, seed=7):
+    return [
+        row.to_quantized(group_size=GROUP_SIZE, bits=BITS)
+        for row in _float_rows(attention, config, prefixes, seed)
+    ]
+
+
+@pytest.fixture
+def dequantized_calls(monkeypatch):
+    """``language._DEQUANTIZED_CALLS``, fresh for the test."""
+    calls = Counter()
+    monkeypatch.setattr(language, "_DEQUANTIZED_CALLS", calls)
+    return calls
+
+
+def _no_sparse_kernel(*args, **kwargs):
+    return None
 
 
 def _counted(original, calls, name, attention, *args, **kwargs):
@@ -220,7 +241,34 @@ def test_packed_row_exact_verify_matches_float_and_rolls_back(monkeypatch):
     _assert_same_singleton(packed, twin)
 
 
-def test_packed_prefill_runs_on_a_dequantized_view(monkeypatch):
+def test_unarmed_packed_singleton_verify_takes_the_gathered_arm(
+    monkeypatch, dequantized_calls
+):
+    config, attention = _layer()
+    (packed,) = _packed_rows(attention, config, (23,))
+    twin = _float_twin(packed)
+    # The float twin's sparse kernels and the packed portable gather round alike.
+    monkeypatch.setattr(qsa_fast, "_nax_sparse_gqa_attention", _no_sparse_kernel)
+    monkeypatch.setattr(qsa_fast, "_native_sparse_gqa_attention", _no_sparse_kernel)
+    calls = _count(monkeypatch, "_gathered_text_prefill")
+    x = mx.random.normal((1, 3, config.hidden_size))
+    positions = mx.arange(23, 26)[None]
+    actual = attention(
+        x, mask="causal", cache=packed, position_ids=positions, target_verify=True
+    )
+    with _oracle_appends(monkeypatch):
+        expected = attention(
+            x, mask="causal", cache=twin, position_ids=positions, target_verify=True
+        )
+    mx.eval(actual, expected)
+    assert len(calls) == 2
+    assert not dequantized_calls
+    assert mx.array_equal(actual, expected).item()
+    assert packed.trim(2) == twin.trim(2) == 2
+    _assert_same_singleton(packed, twin)
+
+
+def test_packed_prefill_runs_on_a_dequantized_view(monkeypatch, dequantized_calls):
     config, attention = _layer()
     (packed,) = _packed_rows(attention, config, (23,))
     twin = _float_twin(packed)
@@ -231,6 +279,7 @@ def test_packed_prefill_runs_on_a_dequantized_view(monkeypatch):
     expected = attention(x, mask="causal", cache=twin)
     mx.eval(actual, expected)
     assert calls == ["_dequantized_call"]
+    assert dequantized_calls == {"prefill": 1}
     assert mx.array_equal(actual, expected).item()
     assert type(packed) is language.QSAQuantizedKVCache
     keys, values = packed.dequantize_for_apc()
@@ -278,7 +327,7 @@ def _batch_step(attention, config, cache, x, target_verify):
 
 
 @pytest.mark.parametrize("kernel", [True, False])
-def test_packed_batch_gathers_and_matches_float(monkeypatch, kernel):
+def test_packed_batch_gathers_and_matches_float(monkeypatch, dequantized_calls, kernel):
     config, attention = _layer()
     packed, twin = _batch_pair(attention, config)
     assert type(packed.kv_cache) is language.BatchQuantizedKVCache
@@ -297,7 +346,26 @@ def test_packed_batch_gathers_and_matches_float(monkeypatch, kernel):
         _assert_same_batch(packed, twin)
     assert len(calls) == 8
     assert kernel_calls == [kernel] * 8
+    assert not dequantized_calls
     assert type(packed) is language.BatchQSAQuantizedKVCache
+
+
+def test_packed_two_row_mtp_verify_takes_the_gathered_batch_arm(
+    monkeypatch, dequantized_calls
+):
+    config, attention = _layer()
+    rows = _packed_rows(attention, config, PREFIXES[:2])
+    packed = language.BatchQSAQuantizedKVCache.merge(rows)
+    twin = language.BatchQSAKVCache.merge([_float_twin(row) for row in rows])
+    calls = _count(monkeypatch, "_gathered_batch")
+    x = mx.random.normal((2, 3, config.hidden_size))
+    actual = _batch_step(attention, config, packed, x, True)
+    with _oracle_appends(monkeypatch):
+        expected = _batch_step(attention, config, twin, x, True)
+    assert calls == ["_gathered_batch"] * 2
+    assert not dequantized_calls
+    assert mx.array_equal(actual, expected).item()
+    _assert_same_batch(packed, twin)
 
 
 def test_packed_batch_below_the_crossover_runs_on_a_dequantized_view(monkeypatch):
@@ -335,10 +403,59 @@ def test_packed_singleton_joins_extends_and_extracts_a_batch():
         for a, b in zip(extracted.state, row.state):
             for x, y in zip(a if isinstance(a, tuple) else (a,), b if isinstance(b, tuple) else (b,)):
                 assert mx.array_equal(x, y).item()
+    # In-place extend cannot change type; the scheduler joins through merge.
     with pytest.raises(TypeError):
         batch.extend(language.QSAKVCache().to_batch([0]))
-    with pytest.raises(TypeError):
-        language.BatchQSAKVCache.merge([first])
+
+
+def _assert_packed_rows(batch, rows, packed_format):
+    """``batch`` holds ``rows`` packed at ``packed_format``, in order."""
+    group_size, bits = packed_format
+    assert type(batch) is language.BatchQSAQuantizedKVCache
+    assert batch._format == packed_format
+    assert (batch.kv_cache.group_size, batch.kv_cache.bits) == packed_format
+    for idx, row in enumerate(rows):
+        if type(row) is language.QSAKVCache:
+            row = row.to_quantized(group_size=group_size, bits=bits)
+        expected, actual = row.dequantize_for_apc(), batch.extract(idx).dequantize_for_apc()
+        for mine, theirs in zip(actual, expected):
+            assert mx.array_equal(mine, theirs).item()
+
+
+@pytest.mark.parametrize("group_size", [GROUP_SIZE, 32])
+def test_float_and_packed_qsa_caches_join_packed(group_size):
+    config, attention = _layer()
+    first, second, third = _float_rows(attention, config, PREFIXES)
+    packed = first.to_quantized(group_size=group_size, bits=BITS)
+    packed_format = (group_size, BITS)
+    # A float row rebuilt outside the post-prefill conversion joins packed.
+    merged = _patched_merge_caches([[packed], [second]])[0]
+    _assert_packed_rows(merged, (packed, second), packed_format)
+    merged = _patched_merge_caches([[second], [packed]])[0]
+    _assert_packed_rows(merged, (second, packed), packed_format)
+    joined = _extend_cache_layer(packed.to_batch([0]), third)
+    _assert_packed_rows(joined, (packed, third), packed_format)
+    joined = _extend_cache_layer(third, packed)
+    _assert_packed_rows(joined, (third, packed), packed_format)
+    float_batch = language.BatchQSAKVCache.merge([second, third])
+    joined = _extend_cache_layer(float_batch, packed)
+    _assert_packed_rows(joined, (second, third, packed), packed_format)
+    assert type(_patched_merge_caches([[second], [third]])[0]) is language.BatchQSAKVCache
+
+
+def test_packed_batch_cache_stores_dense_and_restores_float():
+    config, attention = _layer()
+    batch = language.BatchQSAQuantizedKVCache.merge(
+        _packed_rows(attention, config, PREFIXES[:2])
+    )
+    handler = CacheTypeRegistry.get_handler_for_object(batch)
+    restored = handler.reconstruct_cache(handler.extract_state(batch))
+    assert type(restored) is language.BatchQSAKVCache
+    keys, values = batch.dequantize_for_apc()
+    assert mx.array_equal(restored.keys[..., : restored._idx, :], keys).item()
+    assert mx.array_equal(restored.values[..., : restored._idx, :], values).item()
+    assert restored.left_padding.tolist() == batch.left_padding.tolist()
+    assert mx.array_equal(restored.index_keys, batch.index_keys).item()
 
 
 @pytest.fixture

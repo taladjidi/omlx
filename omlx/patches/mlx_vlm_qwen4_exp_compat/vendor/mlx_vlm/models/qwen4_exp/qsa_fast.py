@@ -2157,27 +2157,30 @@ def contiguous_causal_gathered_qsa(
 
             selected_count = mx.minimum(complete_counts, block_budget)
 
-            nax_output = _nax_sparse_gqa_attention(
-                queries[:, :, start:stop],
-                keys,
-                values,
-                selected_block_rows,
-                q_offset=query_start + start,
-            )
-            if nax_output is not None:
-                outputs.append(nax_output)
-                continue
+            # The sparse kernels read float K/V; packed K/V take the portable
+            # gather below, which dequantizes only the selected rows.
+            if not isinstance(keys, PackedKV):
+                nax_output = _nax_sparse_gqa_attention(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                )
+                if nax_output is not None:
+                    outputs.append(nax_output)
+                    continue
 
-            native_output = _native_sparse_gqa_attention(
-                queries[:, :, start:stop],
-                keys,
-                values,
-                selected_block_rows,
-                q_offset=query_start + start,
-            )
-            if native_output is not None:
-                outputs.append(native_output)
-                continue
+                native_output = _native_sparse_gqa_attention(
+                    queries[:, :, start:stop],
+                    keys,
+                    values,
+                    selected_block_rows,
+                    q_offset=query_start + start,
+                )
+                if native_output is not None:
+                    outputs.append(native_output)
+                    continue
 
             selected_indices = (
                 selected_block_rows[..., None] * ratio

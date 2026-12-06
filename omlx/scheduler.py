@@ -1152,6 +1152,12 @@ def _extend_cache_layer(cache_a: Any, cache_b: Any) -> Any:
 
     cache_a = _to_batched_cache_layer(cache_a)
     cache_b = _to_batched_cache_layer(cache_b)
+    if type(cache_a) is not type(cache_b) and getattr(
+        cache_a, "_omlx_merge_mixed_types", False
+    ):
+        # In-place extend cannot change cache_a's type; the model's merge
+        # converts both sides to one format (Qwen4: float QSA rows get packed).
+        return cache_a.merge([cache_a, cache_b])
     cache_a.extend(cache_b)
     return cache_a
 
@@ -1485,6 +1491,52 @@ def _pack_qsa_cache(cache_obj: Any, bits: int) -> Any:
     if packed.keys is not None:
         mx.eval(packed.keys, packed.values)
     return packed
+
+
+def _convert_turboquant_layer(
+    cache_obj: Any,
+    cache_class: type,
+    bits: float,
+    *,
+    keep_float: bool,
+    prefill_entry: bool,
+) -> tuple[Any, int]:
+    """``cache_obj`` in the selected packed format, and how many layers that
+    converted. ``keep_float`` is TurboQuant's skipped last KV layer; Qwen4 QSA
+    layers stay float at ``prefill_entry`` (their prefill arms read float K/V)."""
+    from mlx_lm.models.cache import CacheList, KVCache
+
+    if type(cache_obj).__name__ == "QSAKVCache":
+        if prefill_entry:
+            return cache_obj, 0
+        return _pack_qsa_cache(cache_obj, int(bits)), 1
+    match cache_obj:
+        case KVCache() | _vlm_cache.KVCache():
+            restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
+            if restored_prefix is not None:
+                return _requantize_onto_restored_prefix(restored_prefix, cache_obj), 1
+            if keep_float:
+                return cache_obj, 0
+            return cache_class.from_cache(cache_obj, bits=bits), 1
+        case CacheList() | _vlm_cache.CacheList():
+            return cache_obj, _convert_cache_list(cache_obj, cache_class, bits)
+        case _:
+            return cache_obj, 0
+
+
+def _convert_cache_list(cache_obj: Any, cache_class: type, bits: float) -> int:
+    """Convert a CacheList's KV sub-caches in place; returns how many."""
+    from mlx_lm.models.cache import KVCache
+
+    new_caches = [
+        cache_class.from_cache(c, bits=bits)
+        if isinstance(c, (KVCache, _vlm_cache.KVCache))
+        else c
+        for c in cache_obj.caches
+    ]
+    converted = sum(a is not b for a, b in zip(cache_obj.caches, new_caches))
+    cache_obj.caches = tuple(new_caches)
+    return converted
 
 
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
@@ -4440,8 +4492,6 @@ class Scheduler:
         subsequent updates retain compressed history throughout the request;
         Qwen4 QSA caches convert only after prefill, whose arms read float K/V.
         """
-        from mlx_lm.models.cache import CacheList, KVCache
-
         from .turboquant_kv import quantized_cache_class
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
@@ -4456,31 +4506,14 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if type(cache_obj).__name__ == "QSAKVCache":
-                if not prefill_entry:
-                    prompt_cache[i] = _pack_qsa_cache(cache_obj, int(bits))
-                    converted += 1
-            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
-                restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
-                if restored_prefix is not None:
-                    prompt_cache[i] = _requantize_onto_restored_prefix(
-                        restored_prefix, cache_obj
-                    )
-                    converted += 1
-                    continue
-                if i == last_kv_idx:
-                    continue
-                prompt_cache[i] = cache_class.from_cache(cache_obj, bits=bits)
-                converted += 1
-            elif isinstance(cache_obj, (CacheList, _vlm_cache.CacheList)):
-                new_caches = []
-                for c in cache_obj.caches:
-                    if isinstance(c, (KVCache, _vlm_cache.KVCache)):
-                        new_caches.append(cache_class.from_cache(c, bits=bits))
-                        converted += 1
-                    else:
-                        new_caches.append(c)
-                cache_obj.caches = tuple(new_caches)
+            prompt_cache[i], count = _convert_turboquant_layer(
+                cache_obj,
+                cache_class,
+                bits,
+                keep_float=i == last_kv_idx,
+                prefill_entry=prefill_entry,
+            )
+            converted += count
         if converted > 0:
             skip_msg = ", skipped last KVCache layer" if skip_last else ""
             logger.info(
