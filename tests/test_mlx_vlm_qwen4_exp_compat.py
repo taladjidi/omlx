@@ -2768,6 +2768,23 @@ def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
     embedding.close()
 
 
+@pytest.mark.parametrize("bits", [None, 4])
+def test_disk_backed_ple_device_gather_matches_the_host_gather(tmp_path, bits):
+    embedding, _ = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits)
+    from mlx_vlm.models.qwen4_exp import language
+
+    if language._ple_rows is None:
+        pytest.skip("requires the native custom kernels")
+    host = np.array([[3, 17, 5], [22, 3, 9], [0, 23, 16]], dtype=np.int64)
+    indices = mx.array(host) + mx.zeros((1,), dtype=mx.int64)
+    assert embedding.gathers_on_device(indices.size)
+    values = embedding.gather_device(indices)
+    expected = embedding.gather_host(host.reshape(-1), host.shape)
+    assert values.shape == (3, 3, 64) and values.dtype == expected.dtype
+    assert mx.array_equal(values, expected).item()
+    embedding.close()
+
+
 def test_tiny_model_forward_is_unchanged_with_host_hashed_ple():
     from mlx_vlm.models.qwen4_exp.language import LanguageModel
 
