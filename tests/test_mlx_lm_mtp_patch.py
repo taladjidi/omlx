@@ -5068,6 +5068,13 @@ def test_singleton_mtp_rebinds_positions_after_prefill_clear(
     ), observed
 
 
+def _lift_mtp_row_cap(model, rows):
+    """Keep the batched verify covered past the adapter's production row cap."""
+    host = getattr(model, "_language_model", getattr(model, "language_model", model))
+    host._omlx_mtp_max_batch_rows = rows
+    return host
+
+
 def _model(family):
     if family == "qwen_vlm":
         from mlx_vlm.models.qwen3_5.config import ModelConfig, TextConfig, VisionConfig
@@ -5382,6 +5389,7 @@ def test_qwen_late_join_as_batch_row_finishes_skips_history_replay(
     apply_batch_kv_capacity_patch()
     mx.random.seed(3702)
     model = _model(family)
+    _lift_mtp_row_cap(model, 3)
     mx.eval(model.parameters())
     bg.apply()
     prompts, joined = [[3, 4, 5], [7, 8, 9, 10, 11]], [12]
@@ -6038,7 +6046,7 @@ def test_batched_head_survives_join_and_staggered_finish(monkeypatch, family):
     try:
         mx.random.seed(173)
         model = _model(family)
-        host = model._language_model
+        host = _lift_mtp_row_cap(model, 4)
         prompts = [[3, 4, 5], [3, 6, 7, 8], [4, 5, 6], [7, 8, 9, 10]]
         limits = [9, 13, 17, 21]
         host._omlx_mtp_decode_enabled = False
@@ -6077,6 +6085,7 @@ def test_cancel_restores_surviving_head_cache(monkeypatch, family):
         bg.apply()
         mx.random.seed(173)
         model = _model(family)
+        _lift_mtp_row_cap(model, 2)
         gen = BatchGenerator(
             model,
             sampler=lambda lp: mx.argmax(lp, -1),
@@ -6241,6 +6250,41 @@ def test_singleton_only_model_decodes_multirow_without_mtp(
         mlx_lm_mtp.set_mtp_active(active)
 
 
+def test_real_qwen4_adapter_cap_decodes_pair_without_mtp_then_resumes(monkeypatch):
+    active = mlx_lm_mtp.is_mtp_active()
+    mlx_lm_mtp.set_mtp_active(True)
+    monkeypatch.setattr(bg, "_DepthController", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bg, "_batch_policy_for_next", lambda batch: None)
+    bg._BATCH_PARK_MEMORY.clear()
+    try:
+        mx.random.seed(173)
+        model = _model("qwen4")  # production cap: no row override
+        mx.eval(model.parameters())
+        host = model._language_model
+        prompts, limits = [[3, 4, 5], [3, 6, 7, 8]], [4, 16]
+        host._omlx_mtp_decode_enabled = False
+        expected, _ = generate(model, prompts, limits)
+        host._omlx_mtp_decode_enabled = True
+        singleton_uids = []
+        singleton_next = bg._mtp_next
+
+        def record_singleton(batch, state):
+            assert len(batch.uids) == 1
+            singleton_uids.append(batch.uids[0])
+            return singleton_next(batch, state)
+
+        def forbidden_batch(*args):
+            pytest.fail("Qwen4 ran batched MTP past its production row cap")
+
+        monkeypatch.setattr(bg, "_mtp_next", record_singleton)
+        monkeypatch.setattr(bg, "_mtp_batch_next", forbidden_batch)
+        actual, _ = generate(model, prompts, limits)
+        assert actual == expected
+        assert 1 in singleton_uids, "The surviving row should regain singleton MTP"
+    finally:
+        mlx_lm_mtp.set_mtp_active(active)
+
+
 def test_singleton_and_ordinary_dispatch_are_preserved(monkeypatch):
     calls = []
 
@@ -6345,7 +6389,7 @@ def test_vector_commit_matches_scalar_states_and_ordinary_tokens(monkeypatch):
     try:
         mx.random.seed(173)
         model = _model("qwen4")
-        host = model._language_model
+        host = _lift_mtp_row_cap(model, 4)
         mx.eval(model.parameters())
         prompts = [
             [3, 4, 5, 6, 7],
@@ -6412,7 +6456,7 @@ def test_shared_verify_boundary_emit_uses_private_row_cache(monkeypatch, family)
     try:
         mx.random.seed(173)
         model = _model(family)
-        host = model._language_model
+        host = _lift_mtp_row_cap(model, 3)
         mx.eval(model.parameters())
         prompts = [[3, 4, 5, 6, 7], [3, 6, 7, 8, 4, 5, 6], [4, 5, 6]]
         limits = [9, 11, 8]
