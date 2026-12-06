@@ -277,6 +277,15 @@ class RuntimePLEForkTests(unittest.TestCase):
             )
         )
 
+    def test_truncated_shard_is_rejected_at_load(self):
+        # The embedding loads through _native_rows -> tensor_rows, so the
+        # reader's tensor_rows is the first call that checks the file size.
+        os.truncate(self.path, self.path.stat().st_size - 100)
+        truncated = NS["_SafeTensorMMap"](self.path)
+        self.addCleanup(truncated.close)
+        with self.assertRaisesRegex(ValueError, "Truncated"):
+            truncated.tensor_rows("weight")
+
     def test_constructor_failure_closes_file(self):
         bad = Path(self.temp.name) / "bad.safetensors"
         bad.write_bytes(b"no")
