@@ -7,6 +7,7 @@ import ctypes
 import importlib
 import json
 import mmap
+import struct
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -2768,20 +2769,80 @@ def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
     embedding.close()
 
 
-@pytest.mark.parametrize("bits", [None, 4])
-def test_disk_backed_ple_device_gather_matches_the_host_gather(tmp_path, bits):
-    embedding, _ = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits)
+def _skip_without_ple_rows():
     from mlx_vlm.models.qwen4_exp import language
 
     if language._ple_rows is None:
         pytest.skip("requires the native custom kernels")
-    host = np.array([[3, 17, 5], [22, 3, 9], [0, 23, 16]], dtype=np.int64)
+
+
+def _assert_device_gather_matches_host(embedding, host):
     indices = mx.array(host) + mx.zeros((1,), dtype=mx.int64)
     assert embedding.gathers_on_device(indices.size)
     values = embedding.gather_device(indices)
     expected = embedding.gather_host(host.reshape(-1), host.shape)
-    assert values.shape == (3, 3, 64) and values.dtype == expected.dtype
+    assert values.shape == host.shape + (64,) and values.dtype == expected.dtype
     assert mx.array_equal(values, expected).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("bits", [None, 4])
+def test_disk_backed_ple_device_gather_matches_the_host_gather(tmp_path, bits, dtype):
+    embedding, _ = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
+    _skip_without_ple_rows()
+    host = np.array([[3, 17, 5], [22, 3, 9], [0, 23, 16]], dtype=np.int64)
+    _assert_device_gather_matches_host(embedding, host)
+    embedding.close()
+
+
+def _write_raw_safetensors(path, entries):
+    """Write ``{name: (dtype, shape, raw bytes)}`` as a safetensors file (numpy cannot hold F8_E4M3)."""
+    header, blobs, position = {}, [], 0
+    for name, (dtype, shape, raw) in entries.items():
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [position, position + len(raw)]}
+        position += len(raw)
+        blobs.append(raw)
+    encoded = json.dumps(header).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"".join(blobs))
+
+
+def test_disk_backed_ple_device_gather_reads_fp8_tables_split_over_two_files(tmp_path):
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    _skip_without_ple_rows()
+    from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
+
+    prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    shards, rows, dims = 4, 8, 64
+    weight_map = {}
+    for file_index in range(2):
+        entries = {}
+        for shard in range(file_index * 2, file_index * 2 + 2):
+            fp8 = mx.to_fp8(mx.random.normal((rows, dims)) * (shard + 1))
+            name = f"{prefix}.shard_{shard}.weight"
+            entries[name] = ("F8_E4M3", (rows, dims), np.asarray(fp8).tobytes())
+            weight_map[name] = f"part{file_index}.safetensors"
+        _write_raw_safetensors(tmp_path / f"part{file_index}.safetensors", entries)
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}), encoding="utf-8")
+    embedding = DiskBackedShardedEmbedding(tmp_path, prefix, (rows,) * shards, dims=dims)
+    assert len(embedding._readers) == 2
+    host = np.array([[0, 9, 17], [31, 8, 16], [24, 7, 15]], dtype=np.int64)
+    _assert_device_gather_matches_host(embedding, host)
+    embedding.close()
+
+
+@pytest.mark.parametrize("rows", [256, 257])
+def test_disk_backed_ple_device_gather_routing_boundary(tmp_path, rows):
+    embedding, _ = _disk_ple(tmp_path, shards=3, rows=100, dims=64)
+    _skip_without_ple_rows()
+    assert embedding.gathers_on_device(rows) is (rows == 256)
+    mx.random.seed(5)
+    indices = mx.random.randint(0, 300, (rows,)).astype(mx.int64)
+    expected = embedding.gather_host(np.asarray(indices), (rows,))
+    if rows == 256:
+        assert mx.array_equal(embedding.gather_device(indices), expected).item()
+    # Either route gives the rows the call returns.
+    assert mx.array_equal(embedding(indices), expected).item()
     embedding.close()
 
 
