@@ -12,7 +12,8 @@ install: install-no-kernels
 	$(MAKE) kernels
 
 # Editable install without the kernels, for machines without full Xcode. The affected
-# model families then fall back to much slower generic paths.
+# model families then fall back to much slower generic paths, and Qwen4 with its PLE
+# table on SSD (qwen4_ple_ssd_offload) fails at load.
 install-no-kernels:
 	$(PYTHON) -m pip install -e .
 

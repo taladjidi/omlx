@@ -125,7 +125,7 @@ def _ple_reader(table: Any, language: Any) -> Callable[[np.ndarray], tuple]:
             plan = table._plan(rows)
             if plan is None:
                 raise RuntimeError("PLE shards with mixed formats are not supported")
-            buffers = table._assemble(rows, plan)
+            buffers = table._assemble_rows(rows, plan)
             _, _, _, _, families, dtypes, bits, group_size = plan
             arrays = [
                 (buffers[f], _SAFETENSORS_DTYPES.get(dtypes[f], dtypes[f].lower()))

@@ -57,6 +57,7 @@ def wrapper():
     return ns["_force_qwen4_exp_sanitize_on_load"]
 
 
+@runtime.requires_native_ple
 class LoadResourceTests(unittest.TestCase):
     def setUp(self):
         self.fixture = runtime.RuntimePLEForkTests()
@@ -115,11 +116,10 @@ class LoadResourceTests(unittest.TestCase):
             caught = exc
         self.assertIs(caught, error)
         self.assertIsNotNone(error.__traceback__)
-        self.assertIsNone(held["reader"]._file)
-        self.assertIsNone(held["reader"]._mapping)
+        self.assertIsNone(held["reader"]._native)
         self.assertTrue(held["model"]._prefetch_executor._shutdown)
         self.assertIs(sys.modules["safetensors"].safe_open, self.safe_open)
-        self.assertIsNotNone(self.fixture.reader._file)  # Old model was never enlisted.
+        self.assertIsNotNone(self.fixture.reader._native)  # Old model was never enlisted.
 
     def test_partial_embedding_constructor_failure_closes_opened_shard(self):
         error = None
@@ -139,7 +139,7 @@ class LoadResourceTests(unittest.TestCase):
     def test_success_transfers_ownership_and_nested_scopes_are_independent(self):
         with resources.ple_load_resources():
             successful = self.embedding()
-        self.assertIsNotNone(next(iter(successful._readers.values()))._file)
+        self.assertIsNotNone(next(iter(successful._readers.values()))._native)
         try:
             with resources.ple_load_resources():
                 outer = self.embedding()

@@ -88,7 +88,8 @@ Richiede macOS 15.0+ (Sequoia), Python 3.11–3.13 e Apple Silicon (M1/M2/M3/M4/
 > Senza di essi queste famiglie ripiegano, senza alcun avviso, su percorsi generici molto più lenti:
 > per GLM-5.2 il prefill DSA fuso è circa 30 volte più veloce con i kernel
 > (845 contro ~29 tok/s misurati su un M3 Ultra), e il fallback consuma anche più
-> memoria (#2137). `make install` li compila e verifica che ciascuno venga caricato. Per farlo
+> memoria (#2137). Qwen4 con la tabella PLE su SSD (`qwen4_ple_ssd_offload`) non ha
+> alternative: senza i kernel il caricamento fallisce. `make install` li compila e verifica che ciascuno venga caricato. Per farlo
 > serve Xcode completo con la toolchain Metal (`xcodebuild -downloadComponent
 > MetalToolchain`); i soli Command Line Tools non la includono (`xcrun: error:
 > unable to find utility "metal"`). Senza Xcode, usa il DMG ufficiale, che

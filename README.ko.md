@@ -87,6 +87,7 @@ macOS 15.0+ (Sequoia), Python 3.11–3.13, Apple Silicon (M1/M2/M3/M4/M5)이 필
 > 필요합니다. 커널이 없으면 해당 모델 계열은 아무런 경고 없이 훨씬 느린 일반 경로로
 > 폴백합니다. GLM-5.2의 경우 fused DSA 프리필이 커널을 쓸 때 약 30배 빠르고(M3
 > Ultra에서 845 vs ~29 tok/s 측정), 폴백 경로는 메모리도 더 씁니다(#2137).
+> PLE 테이블을 SSD에 두는 Qwen4(`qwen4_ple_ssd_offload`)는 폴백이 없어 커널이 없으면 로드에 실패합니다.
 > `make install` 은 커널을 빌드하고 모두 로드되는지 확인합니다. 여기에는 Metal
 > 툴체인이 포함된 전체 Xcode가 필요합니다(`xcodebuild -downloadComponent
 > MetalToolchain`). Command Line Tools만으로는 제공되지 않습니다(`xcrun: error:
