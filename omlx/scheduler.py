@@ -7260,7 +7260,9 @@ class Scheduler:
     def _announce_waiting_first_chunk(self) -> None:
         """Announce the next waiting prompt's first chunk while this prompt's last chunk runs.
 
-        Its cached prefix is looked up, not restored; a wrong guess still warms the rows' pages.
+        Its cached prefix is peeked, not restored; a wrong guess still warms the rows' pages.
+        Call it between the chunk's build and its eval: mx.async_eval of a Qwen4 chunk
+        returns only once the chunk is done, and a launched chunk would hold up the hashing.
         """
         if not self.waiting or self.block_aware_cache is None or not self._qwen4_ple_gathers_ahead():
             return
@@ -7268,13 +7270,12 @@ class Scheduler:
         prompt = request.prompt_token_ids
         if request.vlm_image_hash or len(prompt) < 2:
             return
-        _blocks, rest = self.block_aware_cache.paged_cache.find_shared_prefix(
+        start = self.block_aware_cache.paged_cache.peek_cached_prefix_len(
             prompt,
             extra_keys=request.vlm_extra_keys_for_cache,
             extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
             extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
         )
-        start = len(prompt) - len(rest)
         if start >= len(prompt) - 1:
             return
         block_size = self.config.paged_cache_block_size

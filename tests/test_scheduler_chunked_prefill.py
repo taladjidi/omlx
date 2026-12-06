@@ -20,6 +20,7 @@ from mlx_vlm.models.qwen3_5 import config as qwen3_5_config
 from mlx_vlm.models.qwen3_5 import language as qwen3_5_language
 
 import omlx.scheduler as scheduler_module
+from omlx.cache.paged_cache import PagedCacheManager
 from omlx.exceptions import PrefillMemoryExceededError
 from omlx.models.vlm import VLMModelAdapter
 from omlx.patches import mlx_vlm_qwen4_exp_compat
@@ -1693,15 +1694,13 @@ def test_last_prefill_chunk_announces_the_waiting_prompts_first_chunk():
     scheduler = Scheduler(
         model=model,
         tokenizer=tokenizer,
-        config=SchedulerConfig(prefill_step_size=4, paged_cache_block_size=0),
+        config=SchedulerConfig(prefill_step_size=4, paged_cache_block_size=4),
     )
     waiting = _make_request("lookahead-waiting", n_tokens=15)
     scheduler.waiting.append(waiting)
-    scheduler.block_aware_cache = MagicMock()
-    scheduler.block_aware_cache.paged_cache.find_shared_prefix.return_value = (
-        [],
-        waiting.prompt_token_ids[4:],
-    )
+    paged_cache = PagedCacheManager(block_size=4, max_blocks=8, model_name="m", initial_blocks=8)
+    paged_cache.register_block_hash(paged_cache.get_new_blocks(1)[0], waiting.prompt_token_ids[:4], None)
+    scheduler.block_aware_cache = MagicMock(paged_cache=paged_cache)
     request = _make_request("lookahead-running", n_tokens=11)
     cache = [types.SimpleNamespace(state=mx.array([0]))]
     with patch("omlx.scheduler._sync_and_clear_cache"):

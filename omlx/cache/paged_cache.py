@@ -1082,6 +1082,85 @@ class PagedCacheManager(CacheManager):
 
             return cached_blocks, num_cached_tokens
 
+    def peek_cached_prefix_len(
+        self,
+        token_ids: list[int],
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+    ) -> int:
+        """Tokens ``get_computed_blocks`` would match now, without its side effects.
+
+        Registers no SSD block, allocates or evicts nothing, prunes no tail and
+        counts no hit or miss, so a speculative lookup leaves the cache as it was.
+        """
+        if not self.enable_caching:
+            return 0
+        with self._lock:
+            parent_hash = None
+            num_cached_tokens = 0
+            for end in range(self.block_size, len(token_ids) + 1, self.block_size):
+                block_hash = compute_block_hash(
+                    parent_hash,
+                    token_ids[end - self.block_size : end],
+                    extra_keys=resolve_block_extra_keys(
+                        end,
+                        extra_keys=extra_keys,
+                        extra_key_token_start=extra_key_token_start,
+                        extra_key_ranges=extra_key_ranges,
+                    ),
+                    model_name=self.model_name,
+                )
+                if not self._holds_block(block_hash):
+                    break
+                parent_hash = block_hash
+                num_cached_tokens = end
+            return num_cached_tokens + self._peek_tail_len(
+                token_ids,
+                parent_hash,
+                num_cached_tokens,
+                extra_keys=extra_keys,
+                extra_key_token_start=extra_key_token_start,
+                extra_key_ranges=extra_key_ranges,
+            )
+
+    def _holds_block(self, block_hash: BlockHash) -> bool:
+        """Whether memory or the SSD holds ``block_hash``. Called with ``self._lock`` held."""
+        if self.cached_block_hash_to_block.get_block(block_hash) is not None:
+            return True
+        ssd = self._paged_ssd_cache_manager
+        return ssd is not None and ssd.has_block(block_hash)
+
+    def _peek_tail_len(
+        self,
+        token_ids: list[int],
+        parent_hash: BlockHash | None,
+        start: int,
+        extra_keys: tuple[Any, ...] | None = None,
+        extra_key_token_start: int | None = None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None = None,
+    ) -> int:
+        """Length of the tail ``_match_tail_block`` would return, read-only."""
+        tails = self._tail_index.get(parent_hash) or {}
+        for tail_hash, length in sorted(tails.items(), key=lambda kv: -kv[1]):
+            end = start + length
+            if end > len(token_ids):
+                continue
+            expected = compute_block_hash(
+                parent_hash,
+                token_ids[start:end],
+                extra_keys=resolve_block_extra_keys(
+                    end,
+                    extra_keys=extra_keys,
+                    extra_key_token_start=extra_key_token_start,
+                    extra_key_ranges=extra_key_ranges,
+                ),
+                model_name=self.model_name,
+            )
+            if expected == tail_hash and self._holds_block(tail_hash):
+                return length
+        return 0
+
     # =========================================================================
     # Legacy hash methods (for backwards compatibility)
     # =========================================================================

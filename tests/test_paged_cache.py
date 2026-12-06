@@ -1094,6 +1094,32 @@ class TestPagedCacheManager:
         assert num_tokens == 4
         assert stale_hash not in manager._tail_index[full_hash]
 
+    def test_peek_cached_prefix_len_matches_lookup_without_side_effects(self):
+        """The peek counts what get_computed_blocks would match, but registers no
+        SSD block, prunes no tail and counts no hit or miss."""
+        manager = PagedCacheManager(
+            block_size=4, max_blocks=100, model_name="test-model", initial_blocks=100
+        )
+        hot_hash = self._register_full(manager, None, [1, 2, 3, 4])
+        cold_hash = compute_block_hash(hot_hash, [5, 6, 7, 8], model_name="test-model")
+        cold_tail = self._register_tail(manager, cold_hash, [9, 10, 11], hot=False)
+        stale_tail = self._register_tail(manager, cold_hash, [9, 10], hot=False)
+        mock_ssd = MagicMock(spec=[])
+        mock_ssd.has_block = MagicMock(side_effect=lambda h: h in (cold_hash, cold_tail))
+        manager._paged_ssd_cache_manager = mock_ssd
+        free = manager.free_block_queue.num_free_blocks
+        hits, misses = manager.stats.hits, manager.stats.misses
+
+        assert manager.peek_cached_prefix_len(list(range(1, 13))) == 11
+        assert manager.peek_cached_prefix_len(list(range(1, 11))) == 8
+
+        assert manager.free_block_queue.num_free_blocks == free
+        assert (manager.stats.hits, manager.stats.misses) == (hits, misses)
+        assert manager.cached_block_hash_to_block.get_block(cold_hash) is None
+        assert stale_tail in manager._tail_index[cold_hash]
+        assert manager.get_computed_blocks(list(range(1, 13)))[1] == 11
+        assert manager.get_computed_blocks(list(range(1, 11)))[1] == 8
+
     def test_get_computed_blocks_no_ssd_no_regression(self):
         """Test that without SSD cache manager, behavior is unchanged."""
         manager = PagedCacheManager(
