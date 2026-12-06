@@ -57,6 +57,7 @@ def wrapper():
     return ns["_force_qwen4_exp_sanitize_on_load"]
 
 
+@runtime.requires_native_ple
 class LoadResourceTests(unittest.TestCase):
     def setUp(self):
         self.fixture = runtime.RuntimePLEForkTests()

@@ -146,6 +146,7 @@ def _custom_kernel_build_kwargs() -> dict:
                     f"{quant}/moe_weighted_sum.cpp",
                     f"{quant}/mxfp8_qmv.cpp",
                     f"{quant}/oq_a8.cpp",
+                    f"{quant}/ple_gather.cpp",
                     f"{quant}/ple_rows.cpp",
                     f"{quant}/ane/ane_hybrid.mm",
                 ],

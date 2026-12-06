@@ -15,11 +15,13 @@ import threading
 import time
 import types
 import unittest
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError, wait
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
+
+from omlx.custom_kernels.quant_matmul.fast import _ext
 
 SOURCE = (
     Path(__file__).resolve().parents[1]
@@ -45,7 +47,7 @@ def load_runtime():
             or isinstance(node, ast.Assign)
             and any(
                 isinstance(t, ast.Name)
-                and t.id.startswith("_PLE_")
+                and (t.id.startswith("_PLE_") or t.id == "_ple_gather")
                 and t.id not in {"_PLE_RUNTIME_MODEL_PATH", "_PLE_RUNTIME_MODE"}
                 for t in node.targets
             )
@@ -66,7 +68,7 @@ def load_runtime():
         np=np,
         math=math,
         time=time,
-        wait=wait,
+        _quant_ext=_ext,
         register_ple_resource=lambda *a, **k: None,
         logger=logging.getLogger(__name__),
         mx=NoMLX(),
@@ -86,6 +88,9 @@ def load_runtime():
 
 
 NS = load_runtime()
+requires_native_ple = unittest.skipIf(
+    NS["_ple_gather"] is None, "requires the native custom kernels"
+)
 
 
 def fork_check(callback, timeout=3):
@@ -113,6 +118,7 @@ def fork_check(callback, timeout=3):
         os.waitpid(pid, 0)
 
 
+@requires_native_ple
 class RuntimePLEForkTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -152,48 +158,66 @@ class RuntimePLEForkTests(unittest.TestCase):
         self.reader.close()
         np.testing.assert_array_equal(copied, self.values[[7, 2, 7, 0]])
 
-    def test_page_batches_bound_tasks_and_retry_short_reads(self):
-        pages = np.arange(4 * NS["_PLE_IO_WORKERS"] + 5)
+    def test_page_prefetch_reads_only_unseen_pages_once(self):
         page_size = NS["_PLE_PAGE_SIZE"]
-        self.reader._seen_pages = bytearray(len(pages))
-        reads = []
+        pages = np.arange(5)
+        self.reader._seen_pages = bytearray([1, 0, 0, 1, 0])
+        native = NS["_ple_gather"]
+        touched = []
 
-        def pread(fd, size, offset):
-            count = min(size, page_size // 2)
-            reads.append((offset, count))
-            return b"x" * count
+        def touch_pages(fd, fresh, size):
+            touched.append(fresh.tolist())
+            native.touch_pages(fd, fresh, size)
 
-        pool = MagicMock(wraps=NS["_PLE_IO_POOL"])
-        with patch.dict(NS, {"_PLE_IO_POOL": pool}), patch.object(os, "pread", pread):
+        gather = types.SimpleNamespace(touch_pages=touch_pages)
+        with patch.dict(NS, {"_ple_gather": gather}):
             self.assertFalse(self.reader._prefetch_missing_pages(pages, 0, page_size))
-            self.assertEqual(pool.submit.call_count, NS["_PLE_IO_WORKERS"])
-            self.assertEqual(
-                sorted(reads),
-                [
-                    (offset, page_size // 2)
-                    for offset in range(0, len(pages) * page_size, page_size // 2)
-                ],
-            )
-            self.assertEqual(self.reader._seen_pages, bytes([1]) * len(pages))
-            pool.submit.reset_mock()
             self.assertTrue(self.reader._prefetch_missing_pages(pages, 0, page_size))
-            pool.submit.assert_not_called()
+        self.assertEqual(touched, [[1, 2, 4]])
+        self.assertEqual(self.reader._seen_pages, bytes([1]) * len(pages))
 
     def test_failed_page_batch_leaves_pages_unmarked(self):
-        pages = np.arange(2 * NS["_PLE_IO_WORKERS"])
+        pages = np.arange(8)
         self.reader._seen_pages = bytearray(len(pages))
 
-        def pread(fd, size, offset):
-            if offset == 0:
-                raise OSError("injected batch failure")
-            return b"x" * size
+        def touch_pages(fd, fresh, size):
+            raise OSError("injected batch failure")
 
+        gather = types.SimpleNamespace(touch_pages=touch_pages)
         with (
-            patch.object(os, "pread", pread),
+            patch.dict(NS, {"_ple_gather": gather}),
             self.assertRaisesRegex(OSError, "injected batch failure"),
         ):
             self.reader._prefetch_missing_pages(pages, 0, NS["_PLE_PAGE_SIZE"])
         self.assertFalse(any(self.reader._seen_pages))
+
+    def test_native_row_reads_match_the_file(self):
+        row_bytes = 166
+        table = np.random.default_rng(0).integers(
+            0, 256, size=(4096, row_bytes), dtype=np.uint8
+        )
+        path = Path(self.temp.name) / "table.bin"
+        path.write_bytes(b"h" * 100 + table.tobytes())
+        # Duplicates, unsorted ids, gaps over 64 KiB and runs past 256 rows.
+        rows = np.concatenate(
+            (np.arange(600, 0, -2), [4095, 7, 7, 2000, 3000, 3001, 0])
+        ).astype(np.int64)
+        dest = np.zeros((2 * rows.size, row_bytes), dtype=np.uint8)
+        positions = np.random.default_rng(1).permutation(dest.shape[0])
+        with path.open("rb") as file:
+            fd = file.fileno()
+            jobs = [
+                (fd, 100, row_bytes, rows, positions[start::2].copy(), dest)
+                for start in (0, 1)
+            ]
+            NS["_ple_gather"].read_rows(jobs)
+            for _, _, _, job_rows, job_positions, _ in jobs:
+                np.testing.assert_array_equal(dest[job_positions], table[job_rows])
+            past_end = np.array([4096], dtype=np.int64)
+            with self.assertRaisesRegex(OSError, "short read"):
+                NS["_ple_gather"].read_rows(
+                    [(fd, 100, row_bytes, past_end, np.array([0]), dest)]
+                )
 
     def embedding(self):
         e = object.__new__(NS["DiskBackedShardedEmbedding"])
@@ -256,7 +280,9 @@ class RuntimePLEForkTests(unittest.TestCase):
         e.close()
 
     def test_initialized_global_pool_cannot_be_used_by_new_child_reader(self):
-        self.assertEqual(NS["_PLE_IO_POOL"].submit(lambda: 7).result(timeout=1), 7)
+        NS["_ple_gather"].touch_pages(
+            self.reader._file.fileno(), np.arange(1), NS["_PLE_PAGE_SIZE"]
+        )
 
         def child():
             with self.assertRaisesRegex(RuntimeError, "after fork"):
@@ -348,23 +374,16 @@ class RuntimePLEForkTests(unittest.TestCase):
             self.reader.rows_np("weight", [3])[0], self.values[[3]]
         )
 
-    def test_failed_page_read_drains_peers_before_close_and_reraises(self):
+    def test_failed_page_read_finishes_before_close_and_reraises(self):
         entered, release, finished, closed = (threading.Event() for _ in range(4))
-        real_pread = os.pread
         errors = []
 
-        def pread(fd, size, offset):
-            if offset == 0:
-                if not entered.wait(2):
-                    raise AssertionError("peer did not start")
-                raise OSError("injected first page failure")
+        def touch_pages(fd, pages, size):
             entered.set()
             if not release.wait(2):
-                raise AssertionError("peer not released")
-            return real_pread(fd, size, offset)
+                raise AssertionError("page read not released")
+            raise OSError("injected page failure")
 
-        # Exercise two page requests even though the second is beyond this tiny
-        # fixture's EOF; pread still owns the descriptor until it returns.
         original = self.reader._rows_np_owned
 
         def read_pages(*args):
@@ -384,29 +403,30 @@ class RuntimePLEForkTests(unittest.TestCase):
             finally:
                 finished.set()
 
-        os.pread = pread
         worker = threading.Thread(target=read)
         closer = threading.Thread(target=lambda: (self.reader.close(), closed.set()))
+        gather = types.SimpleNamespace(touch_pages=touch_pages)
         try:
-            worker.start()
-            self.assertTrue(entered.wait(1))
-            closer.start()
-            self.assertFalse(finished.wait(0.03))
-            self.assertFalse(closed.is_set())
-            release.set()
-            worker.join(2)
-            closer.join(2)
+            with patch.dict(NS, {"_ple_gather": gather}):
+                worker.start()
+                self.assertTrue(entered.wait(1))
+                closer.start()
+                self.assertFalse(finished.wait(0.03))
+                self.assertFalse(closed.is_set())
+                release.set()
+                worker.join(2)
+                closer.join(2)
             self.assertTrue(finished.is_set())
             self.assertTrue(closed.is_set())
             self.assertEqual(len(errors), 1)
             self.assertIsInstance(errors[0], OSError)
-            self.assertEqual(str(errors[0]), "injected first page failure")
+            self.assertEqual(str(errors[0]), "injected page failure")
+            self.assertFalse(any(self.reader._seen_pages))
         finally:
             release.set()
             worker.join(2)
             if closer.ident is not None:
                 closer.join(2)
-            os.pread = real_pread
 
     def test_constructor_failure_closes_file(self):
         bad = Path(self.temp.name) / "bad.safetensors"
@@ -438,19 +458,16 @@ class RuntimePLEForkTests(unittest.TestCase):
         e.shard_offsets = (0, 16, 32)
 
         entered, release, finished, closed = (threading.Event() for _ in range(4))
-        real_pread = os.pread
-        fd1 = self.reader._file.fileno()
+        fds = [self.reader._file.fileno(), reader2._file.fileno()]
+        read_fds = []
         errors = []
 
-        def pread(fd, size, offset):
-            if fd == fd1:
-                if not entered.wait(2):
-                    raise AssertionError("peer reader did not start")
-                raise OSError("injected batched shard failure")
+        def read_rows(jobs):
+            read_fds.extend(job[0] for job in jobs)
             entered.set()
             if not release.wait(2):
-                raise AssertionError("peer reader not released")
-            return real_pread(fd, size, offset)
+                raise AssertionError("row reads not released")
+            raise OSError("injected batched shard failure")
 
         host = np.array(list(range(10)) + list(range(16, 26)), dtype=np.int64)
         plan = e._plan(host)
@@ -463,20 +480,22 @@ class RuntimePLEForkTests(unittest.TestCase):
             finally:
                 finished.set()
 
-        os.pread = pread
         worker = threading.Thread(target=run)
         closer = threading.Thread(target=lambda: (reader2.close(), closed.set()))
+        gather = types.SimpleNamespace(read_rows=read_rows)
         try:
-            worker.start()
-            self.assertTrue(entered.wait(1))
-            closer.start()
-            self.assertFalse(finished.wait(0.03))
-            self.assertFalse(closed.is_set())
-            release.set()
-            worker.join(2)
-            closer.join(2)
+            with patch.dict(NS, {"_ple_gather": gather}):
+                worker.start()
+                self.assertTrue(entered.wait(1))
+                closer.start()
+                self.assertFalse(finished.wait(0.03))
+                self.assertFalse(closed.is_set())
+                release.set()
+                worker.join(2)
+                closer.join(2)
             self.assertTrue(finished.is_set())
             self.assertTrue(closed.is_set())
+            self.assertEqual(read_fds, fds)
             self.assertEqual(len(errors), 1)
             self.assertIsInstance(errors[0], OSError)
             self.assertEqual(str(errors[0]), "injected batched shard failure")
@@ -487,7 +506,6 @@ class RuntimePLEForkTests(unittest.TestCase):
             worker.join(2)
             if closer.ident is not None:
                 closer.join(2)
-            os.pread = real_pread
             reader2.close()
             e._readers.clear()
             e.close()

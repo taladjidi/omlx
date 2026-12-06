@@ -11,7 +11,7 @@ import struct
 import time
 import weakref
 from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from functools import partial
@@ -3512,9 +3512,8 @@ def _find_nth_prime_after(start: int, count: int) -> int:
     return prime
 
 
-# Prefetch unseen pages concurrently to overlap SSD reads; keep mmap as the
-# data path. Remembering pages avoids repeating thread-pool work on warm reads.
-# os.pread releases the GIL and does not change the shared file position.
+# Rows on unseen pages are read from the file natively, without the GIL; rows on
+# seen pages are copied from the mmap. pread does not move the file position.
 _PLE_OWNER_PID = os.getpid()
 # Serialize descriptor publication/cleanup across fork, not row reads. These
 # module callbacks retain no readers; child cleanup never takes inherited locks.
@@ -3552,12 +3551,8 @@ def _ple_require_owner(owner_pid=None):
         )
 
 
-_PLE_IO_WORKERS = 48
-_PLE_IO_POOL = ThreadPoolExecutor(
-    max_workers=_PLE_IO_WORKERS, thread_name_prefix="ple-io"
-)
 _PLE_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
-# Gathers of more rows read their missing pages on the I/O pool first; smaller
+# Gathers of more rows read their missing pages natively first; smaller
 # ones (a decode token's rows in each shard) are advised to the kernel instead.
 _PLE_POOL_PREFETCH_ROWS = 8
 # Gathers of at most this many rows (decode and verify steps) copy each
@@ -3568,62 +3563,11 @@ _PLE_SMALL_GATHER_ROWS = 256
 _PLE_REARM_FLOOR_SECONDS = 0.0005
 _PLE_REARM_PER_ROW_SECONDS = 2e-6
 _PLE_REARM_MIN_INTERVAL_SECONDS = 60.0
-_PLE_ROW_BATCH_ROWS = 256
-_PLE_ROW_BATCH_MAX_GAP = 65536
 _PLE_ROW_READ_RETRY_SECONDS = 60.0
 _PLE_MINCORE = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p
 )(("mincore", ctypes.CDLL(None)))
-
-
-def _ple_plan_row_runs(fd, rows, base_offset, row_bytes):
-    unique, inverse = np.unique(rows, return_inverse=True)
-    index = np.arange(unique.size)
-    first = np.ones(unique.size, dtype=bool)
-    if unique.size > 1:
-        first[1:] = (np.diff(unique) - 1) * row_bytes > _PLE_ROW_BATCH_MAX_GAP
-    run = np.maximum.accumulate(np.where(first, index, 0))
-    first |= (index - run) % _PLE_ROW_BATCH_ROWS == 0
-    run = np.maximum.accumulate(np.where(first, index, 0))
-    inner = ((unique - unique[run]) * row_bytes).tolist()
-    starts = np.flatnonzero(first)
-    stops = np.append(starts[1:], unique.size)
-    packed = np.empty((unique.size, row_bytes), dtype=np.uint8)
-    target = memoryview(packed).cast("B")
-    runs = [
-        (fd, low, high, offset, length, row_bytes, inner, target)
-        for low, high, offset, length in zip(
-            starts.tolist(),
-            stops.tolist(),
-            (base_offset + unique[starts].astype(np.int64) * row_bytes).tolist(),
-            ((unique[stops - 1] - unique[starts] + 1) * row_bytes).tolist(),
-        )
-    ]
-    return runs, packed, inverse
-
-
-def _ple_run_row_reads(group) -> None:
-    for fd, low, high, offset, length, row_bytes, inner, target in group:
-        data = os.pread(fd, length, offset)
-        if len(data) < length:
-            parts = [data]
-            got = len(data)
-            while got < length:
-                more = os.pread(fd, length - got, offset + got)
-                if not more:
-                    raise ValueError("Truncated Qwen4 PLE rows")
-                parts.append(more)
-                got += len(more)
-            data = b"".join(parts)
-        if length == (high - low) * row_bytes:
-            target[low * row_bytes : high * row_bytes] = data
-            continue
-        view = memoryview(data)
-        for row in range(low, high):
-            start = inner[row]
-            target[row * row_bytes : (row + 1) * row_bytes] = view[
-                start : start + row_bytes
-            ]
+_ple_gather = getattr(_quant_ext, "ple_gather", None)
 
 
 class _SafeTensorMMap:
@@ -3631,6 +3575,11 @@ class _SafeTensorMMap:
 
     def __init__(self, path: Path):
         _ple_require_owner()
+        if _ple_gather is None:
+            raise RuntimeError(
+                "SSD-backed Qwen4 PLE needs the native quant_matmul extension "
+                "(ple_gather); build it with `make kernels`"
+            )
         self._owner_pid = os.getpid()
         self._resource_lock = Lock()
         self.path = path
@@ -3795,33 +3744,7 @@ class _SafeTensorMMap:
         fresh = needed_pages[seen[needed_pages] == 0]
         if fresh.size == 0:
             return True
-        fd = self._file.fileno()
-
-        def touch(pages) -> None:
-            for page in pages:
-                offset = int(page) * _PLE_PAGE_SIZE
-                remaining = _PLE_PAGE_SIZE
-                while remaining > 0:
-                    chunk = os.pread(
-                        fd, remaining, offset + (_PLE_PAGE_SIZE - remaining)
-                    )
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-
-        # #3602 (Matt Barnson) uses submit/wait to drain failed page batches.
-        # Also drain partial submission here before releasing the reader mutex;
-        # otherwise close could recycle an FD still used by another page read.
-        futures = []
-        try:
-            # Preserve page-read parallelism without one Future per page.
-            task_count = min(fresh.size, _PLE_IO_WORKERS)
-            for index in range(task_count):
-                futures.append(_PLE_IO_POOL.submit(touch, fresh[index::task_count]))
-            for future in futures:
-                future.result()
-        finally:
-            wait(futures)
+        _ple_gather.touch_pages(self._file.fileno(), fresh, _PLE_PAGE_SIZE)
         seen[fresh] = 1
         return False
 
@@ -4186,8 +4109,7 @@ class DiskBackedShardedEmbedding(nn.Module):
                 for reader in acquired
             }
             buffers: dict[int, np.ndarray] = {}
-            run_jobs = []
-            pending_scatter = []
+            cold_reads = []
             pending_seen = []
             for positions, rows, spec in slices:
                 for family in families:
@@ -4224,38 +4146,18 @@ class DiskBackedShardedEmbedding(nn.Module):
                         reader._rearm_if_slow(elapsed, rows.size)
                         continue
                     buffer[positions[~cold]] = view[rows[~cold]]
-                    runs, packed, inverse = _ple_plan_row_runs(
-                        reader._file.fileno(), rows[cold], base_offset, row_bytes
-                    )
-                    run_jobs.extend(runs)
-                    pending_scatter.append(
-                        (family, positions[cold], packed, inverse, np_dtype, shape[1])
-                    )
-                    pending_seen.append((reader, fresh))
-            futures = []
-            try:
-                task_count = min(len(run_jobs), _PLE_IO_WORKERS)
-                for index in range(task_count):
-                    futures.append(
-                        _PLE_IO_POOL.submit(
-                            _ple_run_row_reads, run_jobs[index::task_count]
+                    cold_reads.append(
+                        (
+                            reader._file.fileno(),
+                            base_offset,
+                            row_bytes,
+                            rows[cold],
+                            positions[cold],
+                            buffer,
                         )
                     )
-                for future in futures:
-                    future.result()
-            finally:
-                wait(futures)
-            for (
-                family,
-                dst_positions,
-                packed,
-                inverse,
-                np_dtype,
-                cols,
-            ) in pending_scatter:
-                buffers[family][dst_positions] = (
-                    packed[inverse].view(np_dtype).reshape((-1, cols))
-                )
+                    pending_seen.append((reader, fresh))
+            _ple_gather.read_rows(cold_reads)
             for reader, fresh in pending_seen:
                 np.frombuffer(reader._seen_pages, dtype=np.uint8)[fresh] = 1
             return buffers

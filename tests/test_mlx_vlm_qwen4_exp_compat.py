@@ -43,6 +43,9 @@ from omlx.reasoning_effort import apply_chat_template_with_reasoning_effort_fall
 compat.apply_mlx_vlm_qwen4_exp_compat_patch()
 qwen4_language = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
 qwen4_model = importlib.import_module("mlx_vlm.models.qwen4_exp.qwen4_exp")
+requires_native_ple = pytest.mark.skipif(
+    qwen4_language._ple_gather is None, reason="requires the native custom kernels"
+)
 
 
 def _tiny_config():
@@ -996,7 +999,9 @@ def test_qwen4_mlx_lm_renamed_modules_inherit_quantization(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize("vision", [False, True])
-@pytest.mark.parametrize("mode", ["resident", "mmap"])
+@pytest.mark.parametrize(
+    "mode", ["resident", pytest.param("mmap", marks=requires_native_ple)]
+)
 def test_qwen4_mlx_lm_conversion_loads_like_the_runtime_layout(
     monkeypatch, tmp_path, vision, mode
 ):
@@ -1974,6 +1979,7 @@ def test_qwen4_sanitize_dequantizes_and_stacks_fp8_experts(tmp_path, mtp_num_exp
 
 
 @pytest.mark.parametrize("indexed", [True, False])
+@requires_native_ple
 def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
@@ -2010,6 +2016,27 @@ def test_disk_backed_bf16_ple_reads_only_requested_rows(tmp_path, indexed):
     embedding.close()
 
 
+def _record_native_reads(monkeypatch, ple):
+    native = ple._ple_gather
+    reads = []
+
+    def read_rows(jobs):
+        for _, base, row_bytes, rows, _, _ in jobs:
+            reads.extend((base + row * row_bytes, row_bytes) for row in rows.tolist())
+        native.read_rows(jobs)
+
+    def touch_pages(fd, pages, page_size):
+        reads.extend((page * page_size, page_size) for page in pages.tolist())
+        native.touch_pages(fd, pages, page_size)
+
+    monkeypatch.setattr(
+        ple,
+        "_ple_gather",
+        SimpleNamespace(read_rows=read_rows, touch_pages=touch_pages),
+    )
+    return reads
+
+
 @pytest.fixture
 def disk_ple_reader(tmp_path):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
@@ -2026,11 +2053,11 @@ def disk_ple_reader(tmp_path):
         reader.close()
 
 
-@pytest.mark.parametrize("short_reads", [False, True])
+@requires_native_ple
 def test_disk_backed_ple_page_prefetch_returns_identical_rows(
-    disk_ple_reader, monkeypatch, short_reads
+    disk_ple_reader, monkeypatch
 ):
-    """Read every required page once, retry short reads, and skip warm prefetch."""
+    """Read every required page once and skip warm prefetch."""
     ple, reader, dense = disk_ple_reader
     page_size = ple._PLE_PAGE_SIZE
     row_bytes = 83 * 2
@@ -2048,30 +2075,9 @@ def test_disk_backed_ple_page_prefetch_returns_identical_rows(
         for row in indices
         for offset in range(base + row * row_bytes, base + (row + 1) * row_bytes)
     }
-    reads = []
-    original_pread = ple.os.pread
-
-    def record_pread(fd, size, offset):
-        limit = min(size, page_size // 3) if short_reads else size
-        data = original_pread(fd, limit, offset)
-        reads.append((offset, len(data)))
-        return data
-
-    monkeypatch.setattr(ple.os, "pread", record_pread)
+    reads = _record_native_reads(monkeypatch, ple)
     assert mx.array_equal(reader.rows("weight", indices), expected).item()
-    assert {offset // page_size for offset, _ in reads} == needed_pages
-    file_size = reader.path.stat().st_size
-    for page in needed_pages:
-        spans = sorted(
-            (offset, length)
-            for offset, length in reads
-            if offset // page_size == page and length
-        )
-        cursor = page * page_size
-        for offset, length in spans:
-            assert offset == cursor
-            cursor += length
-        assert cursor == min((page + 1) * page_size, file_size)
+    assert sorted(offset // page_size for offset, _ in reads) == sorted(needed_pages)
     assert all(reader._seen_pages[page] for page in needed_pages)
 
     # Fix the measured time so a busy test host cannot trigger reactivation.
@@ -2082,6 +2088,7 @@ def test_disk_backed_ple_page_prefetch_returns_identical_rows(
 
 
 @pytest.mark.parametrize("row_count", [0, 1, 8])
+@requires_native_ple
 def test_disk_backed_ple_small_gathers_skip_prefetch(
     disk_ple_reader, monkeypatch, row_count
 ):
@@ -2094,6 +2101,7 @@ def test_disk_backed_ple_small_gathers_skip_prefetch(
     prefetch.assert_not_called()
 
 
+@requires_native_ple
 def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(
     disk_ple_reader, monkeypatch, caplog
 ):
@@ -2101,8 +2109,7 @@ def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(
     ple, reader, dense = disk_ple_reader
     indices = list(range(16))
     expected = dense[mx.array(indices, dtype=mx.int32)]
-    pread = MagicMock(wraps=ple.os.pread)
-    monkeypatch.setattr(ple.os, "pread", pread)
+    reads = _record_native_reads(monkeypatch, ple)
     budget = (
         ple._PLE_REARM_FLOOR_SECONDS + len(indices) * ple._PLE_REARM_PER_ROW_SECONDS
     )
@@ -2120,33 +2127,34 @@ def test_disk_backed_ple_rearms_seen_bitmap_on_slow_gather(
         assert mx.array_equal(values, expected).item()
 
     gather(0.0, 1000.0)
-    assert pread.call_count > 0
-    pread.reset_mock()
+    assert reads
+    reads.clear()
     gather(budget / 2, 1000.0)
     assert reader._rearm_count == 0
     assert any(reader._seen_pages)
-    pread.assert_not_called()
+    assert reads == []
 
     gather(budget * 2, 1000.0)
     assert reader._rearm_count == 1
     assert not any(reader._seen_pages)
     assert "re-armed seen-page bitmap" in caplog.text
-    pread.assert_not_called()
+    assert reads == []
 
     gather(0.0, 1001.0)
-    assert pread.call_count > 0
+    assert reads
     assert any(reader._seen_pages)
-    pread.reset_mock()
+    reads.clear()
     gather(budget * 2, 1000.0 + interval - 1.0)
     assert reader._rearm_count == 1
     assert any(reader._seen_pages)
     gather(budget * 2, 1000.0 + interval)
     assert reader._rearm_count == 2
     assert not any(reader._seen_pages)
-    pread.assert_not_called()
+    assert reads == []
 
 
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@requires_native_ple
 def test_disk_backed_affine_ple_supports_all_oq_bits(tmp_path, bits):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
@@ -2202,6 +2210,7 @@ def test_disk_backed_affine_ple_supports_all_oq_bits(tmp_path, bits):
     embedding.close()
 
 
+@requires_native_ple
 def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
     """A token's per-shard gathers advise every page before the first copy; larger gathers keep the pool prefetch."""
     embedding, table = _disk_ple(tmp_path, shards=4, rows=2048, dims=160, bits=4)
@@ -2247,20 +2256,14 @@ def test_disk_backed_ple_advises_a_decode_tokens_pages_before_copying(tmp_path):
     embedding.close()
 
 
-@pytest.mark.parametrize("short_reads", [False, True])
+@requires_native_ple
 def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
-    tmp_path, monkeypatch, short_reads
+    tmp_path, monkeypatch
 ):
     ple = qwen4_language
     rows = 2048
     embedding, table = _disk_ple(tmp_path, shards=4, rows=rows, dims=160, bits=4)
-    reads = []
-    original_pread = ple.os.pread
-
-    def record_pread(fd, size, offset):
-        data = original_pread(fd, min(size, 37) if short_reads else size, offset)
-        reads.append((offset, len(data)))
-        return data
+    reads = _record_native_reads(monkeypatch, ple)
 
     def gather(local):
         indices = mx.array(
@@ -2271,7 +2274,6 @@ def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
             out, mx.take(table, indices.reshape(-1), axis=0)[None]
         ).item()
 
-    monkeypatch.setattr(ple.os, "pread", record_pread)
     monkeypatch.setattr(
         ple,
         "time",
@@ -2280,9 +2282,7 @@ def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
     try:
         local_cold = [0, 0, 1, 2, 10, 11, 20, 40, 100, 101, 200, 201]
         gather(local_cold)
-        assert reads
-        if not short_reads:
-            assert len(reads) == 4 * 3
+        assert len(reads) == 4 * 3 * len(local_cold)
 
         reads.clear()
         gather(local_cold)
@@ -2323,6 +2323,7 @@ def test_disk_backed_ple_batched_assemble_coalesces_and_reuses_warm_rows(
         embedding.close()
 
 
+@requires_native_ple
 def test_disk_backed_ple_batched_assemble_handles_mixed_small_large_and_dense(
     tmp_path,
 ):
@@ -2594,6 +2595,7 @@ def _disk_ple(tmp_path, *, shards, rows, dims, bits=None, dtype=mx.bfloat16):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("bits", [None, 4, 5])
+@requires_native_ple
 def test_disk_backed_ple_gathers_a_chunk_with_one_upload_per_tensor(tmp_path, bits, dtype):
     """A chunk's rows are assembled on the host and uploaded once per tensor, not once per shard."""
     embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
@@ -2611,6 +2613,7 @@ def test_disk_backed_ple_gathers_a_chunk_with_one_upload_per_tensor(tmp_path, bi
     embedding.close()
 
 
+@requires_native_ple
 def test_disk_backed_ple_rejects_out_of_range_indices(tmp_path):
     embedding, _ = _disk_ple(tmp_path, shards=2, rows=4, dims=32, bits=4)
     with pytest.raises(IndexError):
@@ -2618,6 +2621,7 @@ def test_disk_backed_ple_rejects_out_of_range_indices(tmp_path):
     embedding.close()
 
 
+@requires_native_ple
 def test_disk_backed_ple_prefetch_serves_the_matching_call(tmp_path):
     """A prefetched chunk is assembled off the main thread and consumed by the next call with the same indices."""
     embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=5)
@@ -2737,6 +2741,7 @@ def test_host_ngram_indices_match_the_device_hash(previous):
 
 
 @pytest.mark.parametrize(("bits", "dtype"), [(5, mx.bfloat16), (None, mx.bfloat16), (None, mx.float16)])
+@requires_native_ple
 def test_disk_backed_ple_small_gathers_copy_the_same_rows(tmp_path, bits, dtype):
     embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
     host = np.array([3, 17, 5, 22, 3, 9, 0, 23], dtype=np.int64)
@@ -2752,6 +2757,7 @@ def test_disk_backed_ple_small_gathers_copy_the_same_rows(tmp_path, bits, dtype)
     embedding.close()
 
 
+@requires_native_ple
 def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
     embedding, table = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=5)
     indices = np.array([[3, 17, 5], [22, 3, 9]], dtype=np.int64)
@@ -2769,13 +2775,6 @@ def test_disk_backed_ple_gather_host_matches_the_indexed_call(tmp_path):
     embedding.close()
 
 
-def _skip_without_ple_rows():
-    from mlx_vlm.models.qwen4_exp import language
-
-    if language._ple_rows is None:
-        pytest.skip("requires the native custom kernels")
-
-
 def _assert_device_gather_matches_host(embedding, host):
     indices = mx.array(host) + mx.zeros((1,), dtype=mx.int64)
     assert embedding.gathers_on_device(indices.size)
@@ -2787,9 +2786,9 @@ def _assert_device_gather_matches_host(embedding, host):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
 @pytest.mark.parametrize("bits", [None, 4])
+@requires_native_ple
 def test_disk_backed_ple_device_gather_matches_the_host_gather(tmp_path, bits, dtype):
     embedding, _ = _disk_ple(tmp_path, shards=3, rows=8, dims=64, bits=bits, dtype=dtype)
-    _skip_without_ple_rows()
     host = np.array([[3, 17, 5], [22, 3, 9], [0, 23, 16]], dtype=np.int64)
     _assert_device_gather_matches_host(embedding, host)
     embedding.close()
@@ -2807,9 +2806,9 @@ def _write_raw_safetensors(path, entries):
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"".join(blobs))
 
 
+@requires_native_ple
 def test_disk_backed_ple_device_gather_reads_fp8_tables_split_over_two_files(tmp_path):
     compat.apply_mlx_vlm_qwen4_exp_compat_patch()
-    _skip_without_ple_rows()
     from mlx_vlm.models.qwen4_exp.language import DiskBackedShardedEmbedding
 
     prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
@@ -2832,9 +2831,9 @@ def test_disk_backed_ple_device_gather_reads_fp8_tables_split_over_two_files(tmp
 
 
 @pytest.mark.parametrize("rows", [256, 257])
+@requires_native_ple
 def test_disk_backed_ple_device_gather_routing_boundary(tmp_path, rows):
     embedding, _ = _disk_ple(tmp_path, shards=3, rows=100, dims=64)
-    _skip_without_ple_rows()
     assert embedding.gathers_on_device(rows) is (rows == 256)
     mx.random.seed(5)
     indices = mx.random.randint(0, 300, (rows,)).astype(mx.int64)
@@ -2907,6 +2906,7 @@ def test_prompt_lookahead_keeps_the_schedulers_mrope_hook(monkeypatch):
     assert order == ["before", ("prefetch", 2), ("forward", 4), ("forward", 2)]
 
 
+@requires_native_ple
 def test_disk_ple_cancels_displaced_queued_prefetches(tmp_path, monkeypatch):
     from threading import Event
 
@@ -2936,6 +2936,7 @@ def test_disk_ple_cancels_displaced_queued_prefetches(tmp_path, monkeypatch):
         embedding.close()
 
 
+@requires_native_ple
 def test_disk_ple_close_drains_displaced_running_read(tmp_path, monkeypatch):
     from threading import Event, Thread
 
