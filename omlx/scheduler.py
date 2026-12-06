@@ -21,7 +21,7 @@ import threading
 import time
 from array import array
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Callable, Collection, Container
+from collections.abc import Callable, Collection, Container, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -577,6 +577,14 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 CACHE_PROBE_SEQS = 32  # recent stored sequences the divergence probe keeps: 2 x max_concurrent_requests (16); int32, ~512 KB per 128K-token sequence
+PREFIX_COMPARE_CHUNK = 2048  # tokens per vectorised compare step; bounds work on early divergence
+
+
+def _as_int32(x: Sequence[int] | np.ndarray) -> np.ndarray:
+    """int32 view of x; array("i", list) converts ~2x faster than np.asarray."""
+    if isinstance(x, np.ndarray):
+        return np.asarray(x, dtype=np.int32)
+    return np.frombuffer(x if isinstance(x, array) else array("i", x), dtype=np.int32)
 
 
 _MLX_ACTIVE_MEMORY_SAMPLE_STALE_S = 2.0
@@ -11167,12 +11175,18 @@ class Scheduler:
         return extracted, model_cache_config
 
     @staticmethod
-    def _common_prefix_len(a: list[int], b: list[int]) -> int:
-        a32 = np.asarray(a, dtype=np.int32)
-        b32 = np.asarray(b, dtype=np.int32)
-        n = min(len(a32), len(b32))
-        mismatch = np.flatnonzero(a32[:n] != b32[:n])
-        return int(mismatch[0]) if mismatch.size else n
+    def _common_prefix_len(
+        a: Sequence[int] | np.ndarray, b: Sequence[int] | np.ndarray
+    ) -> int:
+        n = min(len(a), len(b))
+        for start in range(0, n, PREFIX_COMPARE_CHUNK):
+            end = min(start + PREFIX_COMPARE_CHUNK, n)
+            a32 = _as_int32(a[start:end])
+            b32 = _as_int32(b[start:end])
+            mismatch = np.flatnonzero(a32 != b32)
+            if mismatch.size:
+                return start + int(mismatch[0])
+        return n
 
     # A re-prefill this large is a seconds-long event worth one INFO line
     # when a recently stored sequence shared at least a full block with the
