@@ -1388,10 +1388,60 @@ _TOKEN_MAJOR_MIN_QUERIES = 32
 _TOKEN_MAJOR_MAX_TOKENS = 131072
 
 
-def _gather_kv_rows(kv: mx.array, indices: mx.array) -> mx.array:
-    """Gather token rows of the stored ``(B, H, N, D)`` cache: ``(B, S)`` -> ``(B, H, S, D)``,
-    ``(B, T, S)`` -> ``(B, T, H, S, D)``. Prefill-width gathers copy token-major below 128k."""
+class PackedKV:
+    """Uniform-affine packed K or V rows ``(packed, scales, biases)`` of a
+    ``(B, H, N, D)`` cache, as ``mx.quantize`` returns them.
 
+    Exposes the logical shape and float dtype so shape checks treat it like
+    the dense cache; token-axis slices apply to all three parts, and the QSA
+    gathers dequantize only the rows they select.
+    """
+
+    __slots__ = ("parts", "group_size", "bits")
+
+    def __init__(self, parts: tuple, group_size: int, bits: int):
+        self.parts = tuple(parts)
+        self.group_size = int(group_size)
+        self.bits = int(bits)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        packed, scales, _ = self.parts
+        return (*packed.shape[:-1], scales.shape[-1] * self.group_size)
+
+    @property
+    def ndim(self) -> int:
+        return self.parts[0].ndim
+
+    @property
+    def dtype(self):
+        return self.parts[1].dtype
+
+    def __getitem__(self, index) -> "PackedKV":
+        """Slice leading axes; the packed last axis must stay whole."""
+        if not isinstance(index, tuple) or index[-1] != slice(None):
+            raise IndexError("PackedKV slices must keep the last axis whole")
+        return PackedKV(tuple(x[index] for x in self.parts), self.group_size, self.bits)
+
+    def map(self, fn: Callable[[mx.array], mx.array]) -> "PackedKV":
+        return PackedKV(tuple(fn(x) for x in self.parts), self.group_size, self.bits)
+
+    def dequantize(self) -> mx.array:
+        return mx.dequantize(*self.parts, group_size=self.group_size, bits=self.bits)
+
+
+def dense_kv(kv: mx.array | PackedKV) -> mx.array:
+    """The float rows of a dense or packed K/V operand."""
+    return kv.dequantize() if isinstance(kv, PackedKV) else kv
+
+
+def _gather_kv_rows(kv: mx.array | PackedKV, indices: mx.array) -> mx.array:
+    """Gather token rows of the stored ``(B, H, N, D)`` cache: ``(B, S)`` -> ``(B, H, S, D)``,
+    ``(B, T, S)`` -> ``(B, T, H, S, D)``. Prefill-width gathers copy token-major below 128k.
+    Packed caches gather the selected codes, scales and biases, then dequantize those rows."""
+
+    if isinstance(kv, PackedKV):
+        return kv.map(functools.partial(_gather_kv_rows, indices=indices)).dequantize()
     per_query = indices.shape[1] if indices.ndim == 3 else 1
     if per_query >= _TOKEN_MAJOR_MIN_QUERIES and kv.shape[2] < _TOKEN_MAJOR_MAX_TOKENS:
         return _gather_kv_rows_token_major(kv, indices)

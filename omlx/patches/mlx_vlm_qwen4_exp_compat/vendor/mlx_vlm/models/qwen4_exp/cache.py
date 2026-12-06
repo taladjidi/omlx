@@ -1940,6 +1940,45 @@ class BatchQuantizedKVCache(_BaseCache):
         cache.offset = int(cache.keys[0].shape[2])
         return cache
 
+    @classmethod
+    def merge(cls, caches):
+        """Left-pad single-sequence quantized caches into one batch."""
+        filled = [c for c in caches if c.keys is not None and c.offset]
+        if not filled:
+            return cls([0] * len(caches))
+        sample = filled[0]
+        if any((c.group_size, c.bits) != (sample.group_size, sample.bits) for c in filled):
+            raise ValueError("Cannot merge quantized caches with different formats")
+        width = max(c.offset for c in filled)
+        padding = [width - (c.offset if c.keys is not None else 0) for c in caches]
+        keys = tuple(
+            mx.zeros((len(caches), *x.shape[1:2], width, x.shape[-1]), dtype=x.dtype)
+            for x in sample.keys
+        )
+        values = tuple(
+            mx.zeros((len(caches), *x.shape[1:2], width, x.shape[-1]), dtype=x.dtype)
+            for x in sample.values
+        )
+        for i, (pad, c) in enumerate(zip(padding, caches)):
+            if c.keys is None or not c.offset:
+                continue
+            for dst, src in zip(keys + values, c.keys + c.values):
+                dst[i : i + 1, :, pad:] = src[..., : c.offset, :]
+        cache = cls(padding, sample.group_size, sample.bits)
+        cache.keys, cache.values = keys, values
+        cache.offset += width
+        cache._idx = width
+        return cache
+
+    def size(self):
+        return self._idx
+
+    @property
+    def nbytes(self):
+        if self.keys is None:
+            return 0
+        return sum(x.nbytes for x in self.keys + self.values)
+
     def filter(self, batch_indices: mx.array):
         """Keep only the sequences at *batch_indices*."""
         if self.keys is not None:

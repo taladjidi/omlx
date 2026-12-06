@@ -1460,6 +1460,22 @@ def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
     return type(cache_obj).__name__ in _TURBOQUANT_KV_CACHE_TYPES
 
 
+# Qwen4 QSA attention caches. The affine8 scheme packs their K/V with MLX
+# uniform affine quantization after prefill (QSA gathers dequantize only the
+# selected rows); their raw indexer keys stay float. Other schemes skip them.
+_QWEN4_QSA_CACHE_NAMES = frozenset({"QSAKVCache", "QSAQuantizedKVCache"})
+_QSA_KV_GROUP_SIZE = 64  # elements per scale/bias pair
+
+
+def _pack_qsa_cache(cache_obj: Any, bits: int) -> Any:
+    """Return a QSAQuantizedKVCache copy of a float QSA cache, materialized so
+    each layer's float K/V can be freed before the next layer packs."""
+    packed = cache_obj.to_quantized(group_size=_QSA_KV_GROUP_SIZE, bits=bits)
+    if packed.keys is not None:
+        mx.eval(packed.keys, packed.values)
+    return packed
+
+
 def _is_turboquant_kv_family_cache(cache_obj: Any) -> bool:
     """Cache layer counted by TurboQuant's skip-last full-attention rule."""
     return isinstance(
@@ -4297,6 +4313,8 @@ class Scheduler:
             return False
 
         def _ok(c: Any) -> bool:
+            if type(c).__name__ in _QWEN4_QSA_CACHE_NAMES:
+                return getattr(self, "_turboquant_kv_scheme", "turboquant") == "affine8"
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
@@ -4375,7 +4393,10 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if type(cache_obj).__name__ == "QSAKVCache":
+                prompt_cache[i] = _pack_qsa_cache(cache_obj, int(bits))
+                converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 if i == last_kv_idx:
                     continue
                 prompt_cache[i] = cache_class(bits=bits)
@@ -4396,12 +4417,15 @@ class Scheduler:
                 f"cache layers set to {bits}-bit{skip_msg}"
             )
 
-    def _apply_turboquant_kv_convert(self, prompt_cache: list[Any]) -> None:
+    def _apply_turboquant_kv_convert(
+        self, prompt_cache: list[Any], *, prefill_entry: bool = False
+    ) -> None:
         """Convert native full-attention caches to the selected packed format.
 
         TurboQuant converts after cold prefill to preserve its hidden states.
-        Affine formats also convert at prefill entry so subsequent updates
-        retain compressed history throughout the request.
+        Affine formats also convert at prefill entry (``prefill_entry``) so
+        subsequent updates retain compressed history throughout the request;
+        Qwen4 QSA caches convert only after prefill, whose arms read float K/V.
         """
         from mlx_lm.models.cache import CacheList, KVCache
 
@@ -4419,7 +4443,11 @@ class Scheduler:
         converted = 0
         bits = float(self._turboquant_kv_bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
+            if type(cache_obj).__name__ == "QSAKVCache":
+                if not prefill_entry:
+                    prompt_cache[i] = _pack_qsa_cache(cache_obj, int(bits))
+                    converted += 1
+            elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
                 restored_prefix = getattr(cache_obj, _RESTORED_TQ_PREFIX_ATTR, None)
                 if restored_prefix is not None:
                     prompt_cache[i] = _requantize_onto_restored_prefix(
@@ -4592,7 +4620,7 @@ class Scheduler:
             and self._turboquant_eligible(prompt_cache)
         ):
             with mx.stream(self._stream):
-                self._apply_turboquant_kv_convert(prompt_cache)
+                self._apply_turboquant_kv_convert(prompt_cache, prefill_entry=True)
 
     @staticmethod
     def _qwen4_actual_gathered_pricing(
@@ -17175,6 +17203,7 @@ class Scheduler:
                     pass
 
             affine_prefill = False
+            qsa_packed_bits = None
             if (
                 self._turboquant_kv_bits is not None
                 and isinstance(head_dim, int)
@@ -17191,7 +17220,19 @@ class Scheduler:
                 )
             ):
                 scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-                affine_prefill = scheme in ("affine4", "affine8")
+                # Packed QSA layers prefill in float and pack afterwards.
+                qsa_packed_bits = (
+                    int(self._turboquant_kv_bits)
+                    if cache_list_for_tq is not None
+                    and any(
+                        type(c).__name__ in _QWEN4_QSA_CACHE_NAMES
+                        for c in cache_list_for_tq
+                    )
+                    else None
+                )
+                affine_prefill = (
+                    scheme in ("affine4", "affine8") and qsa_packed_bits is None
+                )
                 tq_dtype_size = (
                     (
                         ((head_dim * int(self._turboquant_kv_bits) + 31) // 32 * 4 + 4)
@@ -17217,6 +17258,8 @@ class Scheduler:
                     config,
                     cache_list_for_tq,
                     base_dtype_size,
+                    kv_bits=qsa_packed_bits,
+                    kv_group_size=_QSA_KV_GROUP_SIZE,
                 )
             if (
                 kv_bytes_per_token is None

@@ -2050,7 +2050,12 @@ _ROTATING_CACHE_CLASS_NAMES = frozenset(
 # Scheduler._cache_tree_has_arrays_cache plus mlx-lm's MambaCache.
 _ARRAYS_CACHE_CLASS_NAMES = frozenset({"ArraysCache", "SizedArraysCache", "MambaCache"})
 _FULL_KV_CACHE_CLASS_NAMES = frozenset(
-    {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+    {
+        "QSAKVCache",
+        "QSAQuantizedKVCache",
+        "BatchQSAKVCache",
+        "BatchQSAQuantizedKVCache",
+    }
 )
 
 
@@ -2131,8 +2136,15 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     config: Any,
     cache_list: Any,
     dtype_size: float,
+    *,
+    kv_bits: int | None = None,
+    kv_group_size: int = 64,
 ) -> float | None:
-    """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions."""
+    """Price Qwen4 QSA K/V plus its raw index keys and MRoPE positions.
+
+    ``kv_bits`` prices K/V packed at that width with one ``dtype_size`` scale
+    and bias per ``kv_group_size`` elements; the index keys stay float.
+    """
     if not is_qwen4_exp_model_type(_cfg_get(config, "model_type", "")):
         return None
     if cache_list is None:
@@ -2143,7 +2155,7 @@ def estimate_qwen4_exp_kv_bytes_per_token(
             1
             for cache in cache_list
             if type(cache).__name__
-            in {"QSAKVCache", "QSAQuantizedKVCache", "BatchQSAKVCache"}
+            in _FULL_KV_CACHE_CLASS_NAMES
         )
     except Exception:
         return None
@@ -2161,8 +2173,13 @@ def estimate_qwen4_exp_kv_bytes_per_token(
     # QSA keeps ordinary K/V, one raw index-key vector, and up to three int64
     # MRoPE coordinates for every cached token. Text-only positions use one
     # coordinate, but charging all three keeps image requests conservative.
+    kv_element = (
+        float(dtype_size)
+        if kv_bits is None
+        else kv_bits / 8 + 2 * float(dtype_size) / kv_group_size
+    )
     per_layer = (
-        2 * num_kv_heads * head_dim * float(dtype_size)
+        2 * num_kv_heads * head_dim * kv_element
         + indexer_head_dim * float(dtype_size)
         + 3 * 8
     )
