@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 import mlx.core as mx
+import numpy as np
 from mlx.utils import tree_flatten
 from mlx_lm.generate import (
     BatchGenerator,
@@ -574,6 +575,8 @@ except ImportError:
     HAS_OUTPUT_PARSER = False
 
 logger = logging.getLogger(__name__)
+
+CACHE_PROBE_SEQS = 32  # recent stored sequences the divergence probe keeps: 2 x max_concurrent_requests (16); int32, ~512 KB per 128K-token sequence
 
 
 _MLX_ACTIVE_MEMORY_SAMPLE_STALE_S = 2.0
@@ -2841,9 +2844,11 @@ class Scheduler:
         # DEBUG-only prefix-cache divergence probe (issue #1003): recent
         # stored cache sequences, so a miss can be traced to the exact
         # token where the new prompt diverges from what was cached.
-        # Always maintained (int32 arrays, maxlen=4) so large re-prefills
+        # Always maintained (int32 arrays, CACHE_PROBE_SEQS) so large re-prefills
         # can log their divergence point at INFO (#2333).
-        self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(maxlen=4)
+        self._cache_probe_seqs: deque[tuple[str, array | list[int]]] = deque(
+            maxlen=CACHE_PROBE_SEQS
+        )
 
         # Hybrid models whose recurrent state is REBOUND per decode step
         # (ArraysCache/SizedArraysCache: MiniMax, Qwen3.5-Next, GLM-5.3, ...)
@@ -11163,11 +11168,11 @@ class Scheduler:
 
     @staticmethod
     def _common_prefix_len(a: list[int], b: list[int]) -> int:
-        n = min(len(a), len(b))
-        for i in range(n):
-            if a[i] != b[i]:
-                return i
-        return n
+        a32 = np.asarray(a, dtype=np.int32)
+        b32 = np.asarray(b, dtype=np.int32)
+        n = min(len(a32), len(b32))
+        mismatch = np.flatnonzero(a32[:n] != b32[:n])
+        return int(mismatch[0]) if mismatch.size else n
 
     # A re-prefill this large is a seconds-long event worth one INFO line
     # when a recently stored sequence shared at least a full block with the
@@ -11219,8 +11224,9 @@ class Scheduler:
             }
             return
         best_id, best_seq, best_p = None, None, -1
+        prompt_arr = np.asarray(prompt, dtype=np.int32)
         for ref_id, seq in list(self._cache_probe_seqs):
-            p = self._common_prefix_len(prompt, seq)
+            p = self._common_prefix_len(prompt_arr, seq)
             if p > best_p:
                 best_id, best_seq, best_p = ref_id, seq, p
         if best_seq is None:
@@ -15312,8 +15318,8 @@ class Scheduler:
                                 # store_cache, including boundary truncation.
                                 # Always maintained so the large-re-prefill
                                 # INFO line can name the divergence point;
-                                # int32 array keeps the deque(maxlen=4) at
-                                # ~400KB per 100k-token sequence.
+                                # int32 array keeps the deque(CACHE_PROBE_SEQS)
+                                # at ~512KB per 128K-token sequence.
                                 self._cache_probe_seqs.append(
                                     (
                                         request.request_id,

@@ -2,13 +2,14 @@
 """Tests for the DEBUG-only prefix-cache divergence probe (issue #1003)."""
 
 import logging
+from array import array
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from omlx.scheduler import Scheduler
+from omlx.scheduler import CACHE_PROBE_SEQS, Scheduler
 
 
 class _FakeTokenizer:
@@ -18,7 +19,7 @@ class _FakeTokenizer:
 
 def _make_scheduler(block_size=2048):
     sched = object.__new__(Scheduler)
-    sched._cache_probe_seqs = deque(maxlen=4)
+    sched._cache_probe_seqs = deque(maxlen=CACHE_PROBE_SEQS)
     sched.tokenizer = _FakeTokenizer()
     sched.config = MagicMock(spec=[])
     sched.config.paged_cache_block_size = block_size
@@ -46,8 +47,36 @@ class TestCommonPrefixLen:
     def test_empty(self):
         assert Scheduler._common_prefix_len([], [1]) == 0
 
+    @pytest.mark.parametrize(
+        ("a", "b", "expected"),
+        [
+            ([1, 2, 3], [1, 2, 3], 3),
+            ([9, 2, 3], [1, 2, 3], 0),
+            ([1, 2, 9, 4], [1, 2, 3, 4], 2),
+            ([1, 2], [1, 2, 3, 4], 2),
+            ([1, 2, 3, 4], [1, 2], 2),
+            ([], [], 0),
+        ],
+    )
+    def test_list_vs_int32_array(self, a, b, expected):
+        assert Scheduler._common_prefix_len(a, array("i", b)) == expected
+        assert Scheduler._common_prefix_len(array("i", a), array("i", b)) == expected
+
 
 class TestDivergenceProbe:
+    def test_window_keeps_first_of_six_agents(self):
+        sched = _make_scheduler()
+        for k in range(6):
+            seq = [k * 1000 + i for i in range(100)] if k else list(range(100))
+            sched._cache_probe_seqs.append((f"agent-{k}", array("i", seq)))
+        prompt = list(range(60)) + [-5] * 20
+
+        sched._log_prefix_divergence(_request(prompt))
+
+        obs = sched._last_prefix_cache_lookup
+        assert obs["closest_request_id"] == "agent-0"
+        assert obs["common_prefix_tokens"] == 60
+
     def test_logs_divergence_offset_and_context(self, caplog):
         sched = _make_scheduler()
         stored = list(range(100))
