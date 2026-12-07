@@ -8,21 +8,20 @@
 #include "steel_sparse_gqa_attention.h"
 // clang-format on
 
-#define instantiate_qwen4_sparse_gqa(tname, dtype, bk, dc, gqa)                \
+#define instantiate_qwen4_sparse_gqa(tname, dtype, bk, dc, gqa, hp)           \
   instantiate_kernel("qwen4_qsa_sparse_gqa_" #tname "_bk" #bk "_dc" #dc        \
-                     "_gqa" #gqa "_hp16_d256_wm2",                             \
-                     qwen4_qsa_sparse_gqa_attention, dtype, bk, dc, gqa, 16,   \
+                     "_gqa" #gqa "_hp" #hp "_d256_wm2",                        \
+                     qwen4_qsa_sparse_gqa_attention, dtype, bk, dc, gqa, hp,   \
                      256, 2, uint, float)
 
-#define instantiate_qwen4_sparse_gqa_tiles(gqa)                                \
-  instantiate_qwen4_sparse_gqa(float16, half, 128, 32, gqa);                   \
-  instantiate_qwen4_sparse_gqa(float16, half, 256, 32, gqa);                   \
-  instantiate_qwen4_sparse_gqa(float16, half, 64, 64, gqa);                    \
-  instantiate_qwen4_sparse_gqa(float16, half, 128, 64, gqa);                   \
-  instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 128, 32, gqa);            \
-  instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 256, 32, gqa);            \
-  instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 64, 64, gqa);             \
-  instantiate_qwen4_sparse_gqa(bfloat16, bfloat16_t, 128, 64, gqa)
+#define instantiate_qwen4_sparse_gqa_tiles(tname, dtype, gqa, hp)              \
+  instantiate_qwen4_sparse_gqa(tname, dtype, 64, 32, gqa, hp);                 \
+  instantiate_qwen4_sparse_gqa(tname, dtype, 128, 32, gqa, hp);                \
+  instantiate_qwen4_sparse_gqa(tname, dtype, 256, 32, gqa, hp);                \
+  instantiate_qwen4_sparse_gqa(tname, dtype, 64, 64, gqa, hp);                 \
+  instantiate_qwen4_sparse_gqa(tname, dtype, 128, 64, gqa, hp)
 
-instantiate_qwen4_sparse_gqa_tiles(8);
-instantiate_qwen4_sparse_gqa_tiles(12);
+instantiate_qwen4_sparse_gqa_tiles(float16, half, 8, 8);
+instantiate_qwen4_sparse_gqa_tiles(bfloat16, bfloat16_t, 8, 8);
+instantiate_qwen4_sparse_gqa_tiles(float16, half, 12, 16);
+instantiate_qwen4_sparse_gqa_tiles(bfloat16, bfloat16_t, 12, 16);
