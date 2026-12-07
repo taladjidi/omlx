@@ -4194,16 +4194,16 @@ class TestSchedulerBoundarySnapshots:
         with patch("omlx.scheduler._mtp_priming.capture_tail_boundary") as capture:
             scheduler._emit_prefill_tail_snapshot(request, snapshot_cache, 3)
         capture.assert_called_once_with(mock_model, request.request_id, 3)
-        # Other sources stay on the grid.
         scheduler._on_prefill_boundary_snapshot(
             request.request_id, [RotatingStub()], 5, source="completion"
         )
+        # Other sources stay on the grid.
         scheduler._on_prefill_boundary_snapshot(
             request.request_id, [RotatingStub()], 6, source="prefill"
         )
 
         recorded = scheduler._boundary_cache_snapshots[request.request_id]
-        assert set(recorded) == {3}
+        assert set(recorded) == {3, 5}
         assert recorded[3] == snapshot_cache
 
     @pytest.mark.parametrize(

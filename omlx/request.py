@@ -222,6 +222,11 @@ class Request:
     shared_prefix_blocks: int = 0  # Number of shared prefix blocks
     # Ordinary prefix reuse awaiting scheduling validation; None once recorded.
     pending_prefix_cache_tokens: int | None = None
+    # Final cache and finish token; the boundary capture runs after the
+    # last output returns.
+    finish_capture: tuple[list[Any], int] | None = None
+    # Unrecorded stop token the finished cache holds after the output.
+    cache_stop_token: int | None = None
 
     # Memory-pressure requeue. The first ``requeued_output_tokens`` outputs
     # are folded into ``prompt_token_ids`` so re-admission prefills them;
