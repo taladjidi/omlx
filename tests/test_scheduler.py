@@ -1615,6 +1615,7 @@ class TestSchedulerAddRequest:
             extra_key_ranges=None,
             hot_cache_write_back=False,
             _store_tail_terminal=False,
+            keep_resident=True,
         )
 
     def test_async_store_cache_worker_propagates_failure_and_cleans_partial_state(
