@@ -119,11 +119,9 @@ def test_completed_hybrid_boundary_reuses_final_response(
 
         extended = tokens + [0, 9, 10]
         table, remaining = prefix.fetch_cache("next", extended)
-        # The generator prefilled directly, so no prefill tail was captured;
-        # only an aligned completion boundary is reusable here. Unaligned
-        # replies are not stored: the next turn renders them differently on
-        # reasoning templates.
-        if total_tokens % 4:
+        # The generator prefilled directly, so no snapshot covers block end 4
+        # and only a reply ending in the first block is stored.
+        if total_tokens > 4:
             assert table is None
             assert remaining == extended
         else:
@@ -154,16 +152,23 @@ def test_completed_hybrid_boundary_reuses_final_response(
 
 
 @pytest.mark.parametrize(
-    "offsets,expected",
-    [([None], False), ([5], False), ([4, 5], False), ([4], True)],
+    "offsets,expected,stop_token",
+    [
+        ([None], None, None),
+        ([5], 5, 7),
+        ([6], None, None),
+        ([4, 5], None, None),
+        ([4], 4, None),
+    ],
 )
 def test_completion_boundary_requires_known_consistent_positions(
-    mock_model, mock_tokenizer, offsets, expected
+    mock_model, mock_tokenizer, offsets, expected, stop_token
 ):
+    """A cache one past the output holds the fed stop token, stored after it."""
     scheduler = Scheduler(
         model=mock_model,
         tokenizer=mock_tokenizer,
-        config=SchedulerConfig(paged_cache_block_size=4),
+        config=SchedulerConfig(paged_cache_block_size=8),
     )
     scheduler._boundary_snapshot_required = True
     scheduler._on_prefill_boundary_snapshot = MagicMock()
@@ -185,9 +190,11 @@ def test_completion_boundary_requires_known_consistent_positions(
         for offset in offsets
     ]
 
-    scheduler._capture_finished_boundary_snapshot(request, cache)
+    scheduler._capture_finished_boundary_snapshot(request, cache, 7)
 
-    assert scheduler._on_prefill_boundary_snapshot.called is expected
+    capture = scheduler._on_prefill_boundary_snapshot.call_args
+    assert (capture and capture.args[2]) == expected
+    assert request.cache_stop_token == stop_token
     scheduler.shutdown()
 
 
@@ -215,7 +222,7 @@ def test_completion_boundary_counts_output_only_when_reasoning_is_preserved(
     request.needs_think_prefix = True
     cache = [SimpleNamespace(caches=[SimpleNamespace(offset=4), SimpleNamespace()])]
 
-    scheduler._capture_finished_boundary_snapshot(request, cache)
+    scheduler._capture_finished_boundary_snapshot(request, cache, 7)
 
     assert scheduler._on_prefill_boundary_snapshot.called is expected
     scheduler.shutdown()
@@ -224,16 +231,17 @@ def test_completion_boundary_counts_output_only_when_reasoning_is_preserved(
 @pytest.mark.parametrize(
     "total_tokens,existing,expected",
     [
-        (8, {}, True),
-        (8, {3: object()}, True),
+        (8, {4: object()}, True),
+        (7, {3: object(), 4: object()}, True),
         (8, {8: object()}, False),
-        (5, {}, False),
+        (8, {3: object()}, False),
     ],
 )
-def test_completion_capture_ignores_older_tail_but_stays_aligned(
+def test_completion_capture_ignores_older_tail(
     mock_model, mock_tokenizer, total_tokens, existing, expected
 ):
-    """A prefill tail below the end must not block the aligned completion capture."""
+    """A prefill tail below the end does not block the completion capture; a
+    block end without a snapshot does."""
     scheduler = Scheduler(
         model=mock_model,
         tokenizer=mock_tokenizer,
@@ -256,7 +264,7 @@ def test_completion_capture_ignores_older_tail_but_stays_aligned(
         )
     ]
 
-    scheduler._capture_finished_boundary_snapshot(request, cache)
+    scheduler._capture_finished_boundary_snapshot(request, cache, 7)
 
     assert scheduler._on_prefill_boundary_snapshot.called is expected
     if expected:
