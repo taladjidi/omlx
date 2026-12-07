@@ -53,6 +53,7 @@ from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
+from . import e2e_trace
 from .cache.deepseek_v41_delta import compact_snapshot as compact_deepseek_v41_snapshot
 from .cache.deepseek_v41_delta import is_delta as is_deepseek_v41_delta
 from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
@@ -3171,6 +3172,8 @@ class Scheduler:
         finally:
             self._phase_total_ms[phase] += (time.perf_counter() - t0) * 1000.0
             self._phase_count[phase] += 1
+            if e2e_trace.ENABLED:
+                e2e_trace.mark(None, "phase", name=phase, start=t0)
 
     def get_phase_stats(self) -> dict[str, dict[str, float]]:
         """Return accumulated phase timings for diagnostics.
@@ -3314,6 +3317,8 @@ class Scheduler:
         threading.RLock so concurrent access from main and worker is safe.
         """
         self._store_cache_thread_id = threading.get_ident()
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(request_id, "store_start")
         block_table = None
         try:
             # Hold _mx_buffer_access_lock across the worker's mx-buffer
@@ -3323,6 +3328,8 @@ class Scheduler:
             # prevents a SIGABRT when those reclaim the underlying Metal
             # buffer pool mid-read (#1106).
             with _mx_buffer_access_lock:
+                if e2e_trace.ENABLED:
+                    e2e_trace.mark(request_id, "store_locked")
                 with self._phase_timer("store_cache_worker_sync"):
                     _safe_sync_stream(self._stream)
                 store_tail_terminal = getattr(
@@ -3357,6 +3364,8 @@ class Scheduler:
                 self.paged_cache_manager.release_for_eviction(block_table.block_ids)
             if self.block_aware_cache is not None:
                 self.block_aware_cache.clear_request_entry(request_id)
+            if e2e_trace.ENABLED:
+                e2e_trace.mark(request_id, "store_end")
 
     def _prepare_system_prefix_store(
         self, request: "Request", full_cache: list[Any]
@@ -4681,6 +4690,8 @@ class Scheduler:
             _PrefillAbortedError: If prefill is interrupted by a pending abort.
             RuntimeError: If memory limit exceeded during prefill.
         """
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(request.request_id, "external_prefill", tokens=len(tokens))
         _mtp_priming.activate_request(self.model, request.request_id)
         request.prefill_started_at = time.monotonic()
         n_tokens = len(tokens)
@@ -7713,6 +7724,12 @@ class Scheduler:
         A row that stops at its generation-prompt tail also runs the rest.
         Returns, per plan, whether that request's prefill is complete.
         """
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(
+                None,
+                "chunk",
+                rows=[[p.state.request.request_id, int(p.tokens)] for p in plans],
+            )
         interrupt_batch_timing(getattr(self, "batch_generator", None))
         self._prefill_forwards = getattr(self, "_prefill_forwards", 0) + 1
         head = plans[0]
@@ -11954,6 +11971,8 @@ class Scheduler:
         Args:
             request: The request to add
         """
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(request.request_id, "add_run")
         with self._submit_lock:
             if request.request_id in self.requests or any(
                 queued.request_id == request.request_id for queued in self._submitted
@@ -12012,6 +12031,8 @@ class Scheduler:
             for request in submitted:
                 self.requests[request.request_id] = request
         for request in submitted:
+            if e2e_trace.ENABLED:
+                e2e_trace.mark(request.request_id, "add_drained")
             self._resolve_generation_prompt_start(request)
             self._resolve_system_prefix_end(request)
             if self.moe_offload_stats is not None:
@@ -13959,6 +13980,10 @@ class Scheduler:
                 stalled = self._memory_admission_stall_output("admission_paused")
                 if stalled is not None:
                     rejected_outputs.append(stalled)
+                if e2e_trace.ENABLED and self.waiting:
+                    e2e_trace.mark(
+                        self.waiting[0].request_id, "defer", reason="admission_paused"
+                    )
                 break
 
             # Decode fairness: while decodes (own or another engine's) still
@@ -13967,6 +13992,10 @@ class Scheduler:
             # prefills can no longer chain back-to-back inside one step
             # while decodes wait.
             if not self._prefill_gate_open():
+                if e2e_trace.ENABLED:
+                    e2e_trace.mark(
+                        self.waiting[0].request_id, "defer", reason="prefill_gate"
+                    )
                 break
 
             # Store-cache backpressure: when the post-completion pipeline is
@@ -14044,20 +14073,34 @@ class Scheduler:
                     )
                     if stalled is not None:
                         rejected_outputs.append(stalled)
+                    if e2e_trace.ENABLED and self.waiting:
+                        e2e_trace.mark(
+                            self.waiting[0].request_id, "defer", reason="memory_guard"
+                        )
                     break
 
             request = self.waiting[0]
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
             if self._should_defer_for_cache_freshness(request):
+                if e2e_trace.ENABLED:
+                    e2e_trace.mark(
+                        self.waiting[0].request_id, "defer", reason="cache_freshness"
+                    )
                 break
             if (
                 self._should_defer_for_ssd_prefetch(request)
                 and not self._promote_past_ssd_prefetch()
             ):
+                if e2e_trace.ENABLED:
+                    e2e_trace.mark(
+                        self.waiting[0].request_id, "defer", reason="ssd_prefetch"
+                    )
                 break
 
             request = self.waiting.popleft()
+            if e2e_trace.ENABLED:
+                e2e_trace.mark(request.request_id, "admit")
             self._cache_freshness_waits.pop(request.request_id, None)
             self._clear_memory_admission_blocker(request.request_id)
             self._clear_store_cache_admission_blocker(request.request_id)
@@ -14081,6 +14124,14 @@ class Scheduler:
             # #2183/#2197 chunk-view and #2235 batch-KV-mutation fixes.
             with mx.stream(self._stream):
                 self._prepare_prefix_cache_for_request(request)
+            if e2e_trace.ENABLED:
+                e2e_trace.mark(
+                    request.request_id,
+                    "prefix_done",
+                    prompt=len(request.prompt_token_ids or ()),
+                    cached=request.cached_tokens,
+                    remaining=len(request.remaining_tokens or ()),
+                )
 
             # Determine tokens to process and cache to use
             # Note: Don't use `remaining_tokens or prompt_token_ids` because empty list
@@ -16489,6 +16540,8 @@ class Scheduler:
         # their cache store ran.
         finished_ids, self._finished_to_clean = self._finished_to_clean, set()
         self._cleanup_finished(finished_ids)
+        if e2e_trace.ENABLED and finished_ids:
+            e2e_trace.mark(None, "cleaned", ids=list(finished_ids))
 
         # Publish decode activity for cross-engine prefill fairness (a
         # count of 0 removes the entry, so idle engines never throttle a
@@ -16617,6 +16670,10 @@ class Scheduler:
                 if self._vlm_mtp_active:
                     responses.extend(self._step_vlm_mtp())
                 _decode_dt = time.perf_counter() - _t_decode_start
+                if e2e_trace.ENABLED:
+                    e2e_trace.mark(
+                        None, "decoded", start=_t_decode_start, n=len(responses)
+                    )
                 self._repay_decode_debt(_decode_dt)
                 self._sample_row_decode_rate(len(responses), _decode_dt)
                 self._sample_decode_rate(len(responses), _decode_dt)
@@ -16624,6 +16681,15 @@ class Scheduler:
 
                 if responses:
                     outputs, finished_ids = self._process_batch_responses(responses)
+                    if e2e_trace.ENABLED:
+                        e2e_trace.mark(
+                            None,
+                            "processed",
+                            out=[
+                                [o.request_id, o.completion_tokens, o.finished]
+                                for o in outputs
+                            ],
+                        )
                     output.outputs.extend(outputs)
                     output.finished_request_ids.update(finished_ids)
 

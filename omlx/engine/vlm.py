@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import mlx.core as mx
 import numpy as np
 
+from .. import e2e_trace
 from ..api.tool_calling import convert_tools_for_template
 from ..api.utils import (
     clean_special_tokens,
@@ -5439,6 +5440,8 @@ class VLMBatchedEngine(BaseEngine):
             image_cache_key_start,
             image_cache_key_ranges,
         ) = await self._chat_inputs(messages, tools, kwargs)
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(kwargs.get("_request_id"), "chat_prep_done")
 
         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5686,6 +5689,8 @@ class VLMBatchedEngine(BaseEngine):
             image_cache_key_start,
             image_cache_key_ranges,
         ) = await self._chat_inputs(messages, tools, kwargs)
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(kwargs.get("_request_id"), "chat_prep_done")
 
         # SpecPrefill: protect the system-prompt region from token dropping.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5696,6 +5701,8 @@ class VLMBatchedEngine(BaseEngine):
         system_prefix = self._system_prefix_ids(
             messages, convert_tools_for_template(tools) if tools else None, ct_kwargs
         )
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(kwargs.get("_request_id"), "system_prefix_done")
         if system_prefix:
             kwargs["system_prefix_ids"] = system_prefix
 
@@ -5865,6 +5872,8 @@ class VLMBatchedEngine(BaseEngine):
         Returns:
             Tuple of (prompt_or_token_ids, vlm_embeds, vlm_kwargs, image_hash)
         """
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(kwargs.get("_request_id"), "chat_prep_run")
         media_messages, text_messages, images, audio, videos = (
             self._extract_request_media(messages)
         )

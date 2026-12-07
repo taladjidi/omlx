@@ -38,6 +38,7 @@ from typing import (
 
 import mlx.core as mx
 
+from . import e2e_trace
 from .custom_kernels.quant_matmul.fast import share_command_queue
 from .exceptions import (
     PrefillMemoryAbortedError,
@@ -639,6 +640,8 @@ class EngineCore:
                     step_outputs = await loop.run_in_executor(
                         self._mlx_executor, self._step_burst
                     )
+                    if e2e_trace.ENABLED:
+                        e2e_trace.mark(None, "burst_recv", steps=len(step_outputs))
                     self._steps_executed += len(step_outputs)
 
                     # Distribute every step's outputs to collectors (one or
@@ -686,6 +689,8 @@ class EngineCore:
                                 # behind by a disconnected client are swept by
                                 # _reap_orphaned_collectors() via _finished_at.
 
+                    if e2e_trace.ENABLED:
+                        e2e_trace.mark(None, "distributed")
                     if distributed:
                         # Always yield to prevent event loop starvation.
                         # Without this, orphaned requests (client disconnected but
@@ -886,11 +891,15 @@ class EngineCore:
 
         # A rejected request never reaches stream_outputs()/generate(), whose
         # finally-block would otherwise drop the tracking created above.
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(request.request_id, "add_submit")
         try:
             self.scheduler.add_request(request)
         except Exception:
             self._cleanup_request(request_id)
             raise
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(request.request_id, "add_done")
         self._wake_engine_loop()
 
         return request_id

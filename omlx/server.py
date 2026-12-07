@@ -70,6 +70,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from omlx._version import __version__
 
+from . import e2e_trace
 from .api.anthropic_models import (
     MessagesRequest as AnthropicMessagesRequest,
 )
@@ -1473,6 +1474,8 @@ app.add_middleware(DebugRequestLoggingMiddleware)
 # Outermost so oversized bodies are rejected before any buffering below
 # (the debug middleware caches the whole textual body at trace level).
 app.add_middleware(RequestBodySizeLimitMiddleware)
+if e2e_trace.ENABLED:
+    app.add_middleware(e2e_trace.TraceMiddleware)
 
 
 # =============================================================================
@@ -5164,6 +5167,8 @@ async def create_chat_completion(
     }
     ```
     """
+    if e2e_trace.ENABLED:
+        e2e_trace.mark(http_request.headers.get("x-request-id"), "handler")
     _reject_lone_surrogates(request)
     # Log incoming request summary at debug, message content at trace
     logger.debug(
@@ -5289,6 +5294,8 @@ async def create_chat_completion(
             is_partial=is_partial,
             unsupported_mid_system_policy=_unsupported_mid_system_policy(),
         )
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(http_request.headers.get("x-request-id"), "prompt_start")
         # Validate context window before sending to model
         try:
             num_prompt_tokens, prepared_prompt = await _prepare_prompt_off_loop(
@@ -5303,6 +5310,12 @@ async def create_chat_completion(
             if _is_chat_template_error(e):
                 raise HTTPException(status_code=400, detail=f"Chat template error: {e}")
             raise
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(
+                http_request.headers.get("x-request-id"),
+                "prompt_end",
+                tokens=num_prompt_tokens,
+            )
         validate_context_window(num_prompt_tokens, request.model)
 
         # Prepare kwargs
@@ -5421,6 +5434,8 @@ async def create_chat_completion(
         # an incomplete chunked read. Running the check here lets
         # prefill_memory_exceeded_handler return a clean HTTP 400.
         await _raise_if_llm_lease_abort_requested(lease)
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(http_request.headers.get("x-request-id"), "preflight_start")
         await engine.preflight_chat(
             messages,
             request_id=http_request.headers.get("x-request-id"),
@@ -5430,6 +5445,12 @@ async def create_chat_completion(
         await _raise_if_llm_lease_abort_requested(lease)
         inference_request_id = str(uuid.uuid4())
         chat_kwargs["_request_id"] = inference_request_id
+        if e2e_trace.ENABLED:
+            e2e_trace.mark(
+                http_request.headers.get("x-request-id"),
+                "link",
+                rid=inference_request_id,
+            )
 
         if request.stream:
             # Pre-mint the completion id so the keepalive frame (emitted before the
@@ -6892,6 +6913,12 @@ async def stream_chat_completion(
         engine_stream = _with_prompt_progress(engine_stream, progress_request_id)
     try:
         async for output in engine_stream:
+            if e2e_trace.ENABLED:
+                e2e_trace.mark(
+                    kwargs.get("_request_id"),
+                    "srv_out",
+                    n=getattr(output, "completion_tokens", -1),
+                )
             if isinstance(output, _PromptProgress):
                 progress_chunk = ChatCompletionChunk(
                     id=response_id,
