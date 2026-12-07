@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Text-only VLM chats generate from the prompt prepared for the request checks.
 
-The ids ``prepare_chat_prompt`` returns must equal those the media path
-(``_process_chat_messages``) builds for the same request, on real captured
+The ids ``prepare_chat_prompt`` returns, from segment ids cached by earlier
+requests, must equal those the media path (``_process_chat_messages``) builds
+for the same request with uncached segment ids, on real captured
 chat-completion bodies and the real Qwen4 processor. Set
 ``OMLX_QWEN4_CHAT_MODEL_PATH`` to the checkpoint and
 ``OMLX_QWEN4_CHAT_BODIES_DIR`` to a directory of request bodies (``*.json``).
@@ -101,9 +102,16 @@ def test_prepared_ids_equal_media_path_ids(engine, chat_template_kwargs):
             chat_template_kwargs=chat_template_kwargs,
             is_partial=False,
         )
-        media_path = engine._process_chat_messages(
-            copy.deepcopy(messages),
-            tools,
-            {"chat_template_kwargs": chat_template_kwargs, "is_partial": False},
-        )[0]
+        tokenizer = engine._processor.tokenizer
+        cached = tokenizer.tokenize_segment
+        tokenizer.tokenize_segment = cached.__wrapped__
+        try:
+            media_path = engine._process_chat_messages(
+                copy.deepcopy(messages),
+                tools,
+                {"chat_template_kwargs": chat_template_kwargs, "is_partial": False},
+            )[0]
+        finally:
+            tokenizer.tokenize_segment = cached
         assert list(prepared) == list(media_path), path.name
+    assert engine._processor.tokenizer.tokenize_segment.cache_info().hits
