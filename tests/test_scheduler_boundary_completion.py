@@ -152,19 +152,20 @@ def test_completed_hybrid_boundary_reuses_final_response(
 
 
 @pytest.mark.parametrize(
-    "offsets,expected,stop_token",
+    "offsets,finish_token,expected,stop_token",
     [
-        ([None], None, None),
-        ([5], 5, 7),
-        ([6], None, None),
-        ([4, 5], None, None),
-        ([4], 4, None),
+        ([None], 7, None, None),
+        ([5], 7, 5, 7),
+        ([5], None, None, None),
+        ([6], 7, None, None),
+        ([4, 5], 7, None, None),
+        ([4], 7, 4, None),
     ],
 )
 def test_completion_boundary_requires_known_consistent_positions(
-    mock_model, mock_tokenizer, offsets, expected, stop_token
+    mock_model, mock_tokenizer, offsets, finish_token, expected, stop_token
 ):
-    """A cache one past the output holds the fed stop token, stored after it."""
+    """A cache one past the output holds the stop token only if it was unrecorded."""
     scheduler = Scheduler(
         model=mock_model,
         tokenizer=mock_tokenizer,
@@ -190,7 +191,7 @@ def test_completion_boundary_requires_known_consistent_positions(
         for offset in offsets
     ]
 
-    scheduler._capture_finished_boundary_snapshot(request, cache, 7)
+    scheduler._capture_finished_boundary_snapshot(request, cache, finish_token)
 
     capture = scheduler._on_prefill_boundary_snapshot.call_args
     assert (capture and capture.args[2]) == expected
@@ -510,6 +511,42 @@ def _chunked_scheduler_rig(mock_tokenizer, tmp_path, kind):
     # decoding rows finish before the chunked prefill reaches its probe point.
     scheduler._decode_fairness = False
     return model, scheduler, prefix
+
+
+def test_failed_terminal_capture_still_cleans_request(
+    mock_tokenizer, tmp_path, monkeypatch
+):
+    """A failed terminal snapshot leaves the step running and the request cleaned."""
+    _, scheduler, _ = _chunked_scheduler_rig(mock_tokenizer, tmp_path, "gdn")
+    request = Request(
+        request_id="failed-capture",
+        prompt=list(range(3, 9)),
+        sampling_params=SamplingParams(max_tokens=2, temperature=0),
+    )
+
+    def fail_capture(*_args):
+        raise RuntimeError("snapshot save failed")
+
+    monkeypatch.setattr(scheduler, "_capture_finished_boundary_snapshot", fail_capture)
+    try:
+        scheduler.add_request(request)
+        for _ in range(20):
+            scheduler.step()
+            if scheduler._finished_to_clean:
+                break
+        assert request.finish_capture is not None
+
+        scheduler.step()
+        for future in list(scheduler._inflight_store_futures.values()):
+            future.result(timeout=30)
+        scheduler._drain_pending_async_removes()
+
+        assert request.finish_capture is None
+        assert request.request_id not in scheduler.requests
+        assert request.request_id not in scheduler.running
+    finally:
+        scheduler.shutdown()
+        scheduler.batch_generator = None
 
 
 @pytest.mark.parametrize(
