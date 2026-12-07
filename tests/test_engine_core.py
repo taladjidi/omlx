@@ -2223,10 +2223,10 @@ class TestStepBurst:
 
     @pytest.mark.parametrize(
         ("prefilling", "expected_steps"),
-        [(True, 1), (False, 4)],
+        [(True, 1), (False, 1)],
         ids=["prefill_in_flight", "no_prefill"],
     )
-    def test_finished_request_ends_burst_while_prefilling(
+    def test_finished_request_ends_burst(
         self, mock_model, mock_tokenizer, prefilling, expected_steps
     ):
         engine = self._make_engine(mock_model, mock_tokenizer, max_steps=4, budget=0.1)

@@ -563,10 +563,10 @@ class EngineCore:
         scheduler.step() services aborts/admission/finish every step, so
         correctness is unchanged; the only cost is event-loop responsiveness,
         bounded by decode_burst_budget_s. Stops early when no work remains, a
-        request has not yet produced visible text, a request finishes while a
-        chunked prefill is in flight, a prefill eviction needs the (async)
-        callback, or the budget elapses — the budget also ends the burst when
-        a slow prefill-chunk step lands, including the first one.
+        request has not yet produced visible text, a request finishes, a
+        prefill eviction needs the (async) callback, or the budget elapses — the
+        budget also ends the burst when a slow prefill-chunk step lands,
+        including the first one.
 
         Runs on the MLX executor thread. Returns the SchedulerOutputs in order.
         """
@@ -600,11 +600,8 @@ class EngineCore:
             if any([self._awaits_first_text(item, running) for item in last.outputs]):
                 break
             # A finished request's last output (finish reason, usage) would
-            # otherwise wait for the rest of the burst, which can be a whole
-            # prefill chunk while a prefill is in flight.
-            if last.finished_request_ids and getattr(
-                self.scheduler, "prefilling", None
-            ):
+            # otherwise wait for the rest of the burst and its cache store.
+            if last.finished_request_ids:
                 break
             if (
                 not last.has_work  # throttled/idle: stop and let the loop wait

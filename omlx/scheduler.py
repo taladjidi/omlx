@@ -2694,6 +2694,7 @@ class Scheduler:
         }
         self.requests: dict[str, Request] = {}  # All requests by ID
         self.finished_req_ids: set[str] = set()  # Recently finished
+        self._finished_to_clean: set[str] = set()
         self._generation_overflow_recovery_ids: set[str] = set()
         # Memory-pressure requeue. ProcessMemoryEnforcer sets the flag on the
         # asyncio thread and step() drains it; requeued ids are re-admitted one
@@ -16421,6 +16422,11 @@ class Scheduler:
         output = SchedulerOutput()
         prefill_forwards = getattr(self, "_prefill_forwards", 0)
 
+        # The previous step returned these requests' last outputs before
+        # their cache store ran.
+        finished_ids, self._finished_to_clean = self._finished_to_clean, set()
+        self._cleanup_finished(finished_ids)
+
         # Publish decode activity for cross-engine prefill fairness (a
         # count of 0 removes the entry, so idle engines never throttle a
         # prefilling one).
@@ -16579,7 +16585,7 @@ class Scheduler:
                         )
                         self._tokens_since_kv_cache_eval = 0
 
-                    self._cleanup_finished(finished_ids)
+                    self._finished_to_clean.update(finished_ids)
 
                     # Periodic Metal allocator cleanup during long decodes.
                     # mx.random.categorical inside the sampler allocates a
@@ -16838,6 +16844,7 @@ class Scheduler:
         self.running.clear()
         self.requests.clear()
         self.finished_req_ids.clear()
+        self._finished_to_clean.clear()
         _unregister_uid_rows_for_model(self.model)
         self.request_id_to_uid.clear()
         self.uid_to_request_id.clear()

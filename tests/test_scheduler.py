@@ -284,7 +284,10 @@ class TestSchedulerStepOutputs:
 
         assert output.outputs == [prefill_error, decode_output]
         assert output.finished_request_ids == {"running"}
-        scheduler._cleanup_finished.assert_called_once_with({"running"})
+        # The finished request is cleaned up after its last output returns.
+        scheduler._cleanup_finished.assert_called_once_with(set())
+        scheduler.step()
+        assert scheduler._cleanup_finished.call_args_list[1] == call({"running"})
 
     def test_decode_materializes_cache_at_configured_interval(
         self, mock_model, mock_tokenizer
