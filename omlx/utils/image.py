@@ -325,6 +325,22 @@ def _load_image_bytes(
     return rgb
 
 
+def has_media_parts(messages: list[dict[str, Any]]) -> bool:
+    """Whether any message has a content part that is not text."""
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                part_type = (
+                    part.get("type")
+                    if isinstance(part, dict)
+                    else getattr(part, "type", None)
+                )
+                if part_type != "text":
+                    return True
+    return False
+
+
 def extract_images_from_messages(
     messages: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Image.Image], List]:

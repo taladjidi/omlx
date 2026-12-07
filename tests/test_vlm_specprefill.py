@@ -38,11 +38,11 @@ async def test_vlm_chat_forwards_specprefill_threshold_and_keep_pct():
 
     engine._engine.stream_outputs = _one_output_stream
 
-    # Mock _process_chat_messages to skip mlx-vlm template processing
+    # Mock _chat_inputs to skip mlx-vlm template processing
     def _mock_process(messages, tools, kwargs):
         return "<prompt>", None, {}, None, None, []
 
-    with patch.object(engine, "_process_chat_messages", side_effect=_mock_process):
+    with patch.object(engine, "_chat_inputs", side_effect=_mock_process):
         async for _ in engine.stream_chat(
             messages=[{"role": "user", "content": "Hello"}],
             max_tokens=1,
@@ -145,7 +145,7 @@ class TestVLMEngineSpecPrefillForwarding:
         engine._engine._mlx_executor = ThreadPoolExecutor(max_workers=1)
         engine._engine.generate = AsyncMock(return_value=self._fake_output())
 
-        # VLM prompts are pre-tokenized (list[int]) by _process_chat_messages;
+        # VLM prompts are pre-tokenized (list[int]) by _chat_inputs;
         # full_tokens = len(prompt) = 10, non_system_tokens = 4, so
         # system_end = 10 - 4 = 6.
         engine._tokenizer = MagicMock()
@@ -160,7 +160,7 @@ class TestVLMEngineSpecPrefillForwarding:
             {"role": "user", "content": "hello"},
         ]
         try:
-            with patch.object(engine, "_process_chat_messages", side_effect=_mock_process):
+            with patch.object(engine, "_chat_inputs", side_effect=_mock_process):
                 await engine.chat(messages)
         finally:
             engine._engine._mlx_executor.shutdown(wait=False)
@@ -189,7 +189,7 @@ class TestVLMEngineSpecPrefillForwarding:
             {"role": "user", "content": "hi"},
         ]
         try:
-            with patch.object(engine, "_process_chat_messages", side_effect=_mock_process):
+            with patch.object(engine, "_chat_inputs", side_effect=_mock_process):
                 await engine.chat(messages)
         finally:
             engine._engine._mlx_executor.shutdown(wait=False)
