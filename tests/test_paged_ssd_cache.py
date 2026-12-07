@@ -7,6 +7,7 @@ enabling larger effective cache sizes than GPU memory allows.
 """
 
 import errno
+import fcntl
 import gc
 import json
 import logging
@@ -36,6 +37,30 @@ from omlx.cache.paged_ssd_cache import (
     numerics_revision_for_model,
     parse_size,
 )
+
+MIB = 1024**2  # bytes
+WARM_MIXED_FILE_BYTES = 16 * MIB + 5000  # 16 MiB plus a partial last page
+WARM_CACHED_RUN_BYTES = 4 * MIB  # run read back into the page cache, at offset 4 MiB
+
+
+def _write_without_page_cache(path: Path, data: bytes) -> None:
+    """Write and fsync `data` with F_NOCACHE so no page of it stays cached."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT)
+    try:
+        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_into_page_cache(path: Path, offset: int, length: int) -> None:
+    """Read `length` bytes at `offset` through a normal descriptor."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.pread(fd, length, offset)
+    finally:
+        os.close(fd)
 
 
 def _has_mlx() -> bool:
@@ -701,20 +726,52 @@ class TestPagedSSDCacheManager:
         assert file_path.parent.name == "a"
         assert file_path.suffix == ".safetensors"
 
-    def test_warm_files_reads_each_file_and_skips_missing_ones(self, tmp_path: Path):
-        block = tmp_path / "block.safetensors"
-        block.write_bytes(b"x" * 5000)
-        files = [(tmp_path / "evicted.safetensors", 10), (block, 5000)]
+    def test_warm_files_reads_only_uncached_pages_and_skips_missing_files(
+        self, tmp_path: Path
+    ):
+        from omlx.custom_kernels.quant_matmul.fast import cache_io
 
-        stop = threading.Event()
-        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
-            1,
+        written = tmp_path / "written.safetensors"
+        written.write_bytes(b"x" * 5000)
+        # A file never written holds no page in the page cache; 20 MiB spans
+        # three 8 MiB native reads.
+        sparse = tmp_path / "sparse.safetensors"
+        with open(sparse, "wb") as f:
+            f.truncate(20 * 1024**2)
+        files = [
+            (tmp_path / "evicted.safetensors", 10),
+            (written, 5000),
+            (sparse, 20 * 1024**2),
+        ]
+
+        stop = cache_io().StopFlag()
+        assert PagedSSDCacheManager.warm_files(files, stop) == (
+            2,
+            20 * 1024**2,
             5000,
         )
         stop.set()
-        assert PagedSSDCacheManager.warm_files(files, stop, chunk_bytes=1024) == (
+        assert PagedSSDCacheManager.warm_files(files, stop) == (0, 0, 0)
+
+    def test_warm_files_reads_only_the_uncached_runs(self, tmp_path: Path):
+        """Alternating cached/uncached runs and a partial last page."""
+        from omlx.custom_kernels.quant_matmul.fast import cache_io
+
+        path = tmp_path / "mixed.safetensors"
+        _write_without_page_cache(path, b"x" * WARM_MIXED_FILE_BYTES)
+        _read_into_page_cache(path, WARM_CACHED_RUN_BYTES, WARM_CACHED_RUN_BYTES)
+
+        stop = cache_io().StopFlag()
+        files = [(path, WARM_MIXED_FILE_BYTES)]
+        assert PagedSSDCacheManager.warm_files(files, stop) == (
+            1,
+            WARM_MIXED_FILE_BYTES - WARM_CACHED_RUN_BYTES,
+            WARM_CACHED_RUN_BYTES,
+        )
+        assert PagedSSDCacheManager.warm_files(files, stop) == (
+            1,
             0,
-            1024,
+            WARM_MIXED_FILE_BYTES,
         )
 
     def test_enforce_size_limit(self, tmp_path: Path):
@@ -2528,29 +2585,55 @@ class TestAsyncBackgroundWrite:
         assert mx.allclose(t1, loaded_arrays["tensor_a"]).item()
         assert mx.allclose(t2, loaded_arrays["tensor_b"]).item()
 
-    def test_write_safetensors_no_mx_fsyncs_before_close(self, mx, tmp_path):
-        """The file must be durable on disk before any caller renames it
-        into place -- otherwise a crash between close() and the rename can
-        leave the renamed file pointing at data that was only ever in the
-        OS page cache, reading back as truncated/zero-filled garbage."""
-        import omlx.cache.paged_ssd_cache as ssd_mod
+    def test_write_safetensors_no_mx_bytes_match_python_writer(self, mx, tmp_path):
+        """Native write: same bytes as the Python writer it replaced, loadable."""
+        import hashlib
 
-        t1 = mx.ones((4,), dtype=mx.float32)
-        mx.eval(t1)
-        tensors_raw = {"tensor_a": _extract_tensor_bytes(t1)}
-        out_path = str(tmp_path / "test.safetensors")
+        import numpy as np
 
-        calls = []
-        real_fsync = ssd_mod.os.fsync
+        keys = np.arange(3 * 5 * 64, dtype=np.float16)
+        values = np.arange(777, dtype=np.int32) * 7919
+        state = np.frombuffer(bytes(range(256)) * 9, dtype=np.uint8)
+        tensors_raw = {
+            "layer.0.keys": (keys.tobytes(), "F16", [3, 5, 64]),
+            "layer.0.values": (values.tobytes(), "I32", [777]),
+            "layer.1.state": (state.tobytes(), "U8", [2304]),
+        }
+        metadata = {"block_hash": "ab" * 32, "num_layers": "2", "model_name": "golden"}
+        out_path = tmp_path / "golden.safetensors"
 
-        def spy_fsync(fd):
-            calls.append(fd)
-            return real_fsync(fd)
+        assert _write_safetensors_no_mx(str(out_path), tensors_raw, metadata) == 7700
+        # sha256 of the Python writer's output at 2d646eda for this input.
+        assert hashlib.sha256(out_path.read_bytes()).hexdigest() == (
+            "1440b23268409fe23ed9962189e3fd1d3981a5c6c78a52145c2b72bec02c24e9"
+        )
+        loaded, loaded_meta = mx.load(str(out_path), return_metadata=True)
+        assert loaded_meta == metadata
+        assert np.array_equal(np.array(loaded["layer.0.keys"]).ravel(), keys)
+        assert np.array_equal(np.array(loaded["layer.0.values"]), values)
+        assert np.array_equal(np.array(loaded["layer.1.state"]), state)
 
-        with patch.object(ssd_mod.os, "fsync", spy_fsync):
-            _write_safetensors_no_mx(out_path, tensors_raw)
+    def test_write_safetensors_no_mx_raises_os_error_with_errno(self, tmp_path):
+        """_write_block_file tells a full disk apart by errno."""
+        out_path = tmp_path / "missing-dir" / "block.safetensors"
+        with pytest.raises(FileNotFoundError) as raised:
+            _write_safetensors_no_mx(str(out_path), {"t": (b"1234", "U8", [4])})
+        assert raised.value.errno == errno.ENOENT
+        assert raised.value.filename == str(out_path)
 
-        assert len(calls) == 1
+    def test_write_safetensors_no_mx_fsyncs_the_file(self, tmp_path):
+        """A written block file is fsynced once; a failed open fsyncs nothing."""
+        from omlx.custom_kernels.quant_matmul.fast import cache_io
+
+        tensors = {"t": (b"1234", "U8", [4])}
+        before = cache_io().fsync_calls()
+        _write_safetensors_no_mx(str(tmp_path / "block.safetensors"), tensors)
+        assert cache_io().fsync_calls() == before + 1
+        with pytest.raises(FileNotFoundError):
+            _write_safetensors_no_mx(
+                str(tmp_path / "missing-dir" / "block.safetensors"), tensors
+            )
+        assert cache_io().fsync_calls() == before + 1
 
     def test_fsync_parent_dir_fsyncs_the_directory(self, tmp_path):
         """F1: renaming a file into place doesn't guarantee the directory

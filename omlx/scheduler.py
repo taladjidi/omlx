@@ -2928,7 +2928,8 @@ class Scheduler:
         self._cache_freshness_waits: dict[str, _CacheFreshnessWait] = {}
         self._ssd_prefetches: dict[str, _SsdPrefetch | None] = {}
         self._ssd_prefetch_executor: concurrent.futures.ThreadPoolExecutor | None = None
-        self._ssd_prefetch_stop = threading.Event()
+        # Native cache_io.StopFlag, made with the executor.
+        self._ssd_prefetch_stop: Any = None
         self._prefix_cache_prepared: set[str] = set()
 
         # Mapping between our request IDs and BatchGenerator UIDs
@@ -11415,15 +11416,16 @@ class Scheduler:
             if not prefetch.future.done():
                 return True
             self._ssd_prefetches[rid] = None
-            read_files, read_bytes = prefetch.future.result()
+            read_files, read_bytes, cached_bytes = prefetch.future.result()
             elapsed = max(1e-6, time.monotonic() - prefetch.started_s)
             logger.info(
-                "SSD prefetch for %s done: %d/%d blocks, %.2f GB in %.1fs "
-                "(%.0f MB/s)",
+                "SSD prefetch for %s done: %d/%d blocks, %.2f GB read, "
+                "%.2f GB already cached, in %.1fs (%.0f MB/s)",
                 rid,
                 read_files,
                 prefetch.blocks,
                 read_bytes / 1024**3,
+                cached_bytes / 1024**3,
                 elapsed,
                 read_bytes / 1024**2 / elapsed,
             )
@@ -11441,6 +11443,9 @@ class Scheduler:
         if n_bytes < self._SSD_PREFETCH_MIN_BYTES:
             return False
         if self._ssd_prefetch_executor is None:
+            from .custom_kernels.quant_matmul.fast import cache_io
+
+            self._ssd_prefetch_stop = cache_io().StopFlag()
             self._ssd_prefetch_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="omlx-ssd-prefetch"
             )
