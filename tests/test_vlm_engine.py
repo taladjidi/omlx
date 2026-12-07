@@ -71,6 +71,9 @@ class MockVLMTokenizer:
     def encode(self, text, **kwargs):
         return list(range(max(1, len(text.split()))))
 
+    def __call__(self, text, **kwargs):
+        return {"input_ids": self.encode(text)}
+
     def decode(self, ids, **kwargs):
         return "decoded text"
 
@@ -253,7 +256,7 @@ class TestVLMToolForwarding:
     ]
 
     @staticmethod
-    def _process_chat_messages(*args):
+    def _chat_inputs(*args):
         return "prompt", None, {}, None, 0, []
 
     @staticmethod
@@ -287,8 +290,8 @@ class TestVLMToolForwarding:
         try:
             with patch.object(
                 engine,
-                "_process_chat_messages",
-                side_effect=self._process_chat_messages,
+                "_chat_inputs",
+                side_effect=self._chat_inputs,
             ):
                 await engine.chat(
                     [{"role": "user", "content": "write json"}], tools=self.tools
@@ -324,8 +327,8 @@ class TestVLMToolForwarding:
         try:
             with patch.object(
                 engine,
-                "_process_chat_messages",
-                side_effect=self._process_chat_messages,
+                "_chat_inputs",
+                side_effect=self._chat_inputs,
             ):
                 await engine.chat([{"role": "user", "content": "hi"}])
                 assert (
@@ -362,8 +365,8 @@ class TestVLMToolForwarding:
         try:
             with patch.object(
                 engine,
-                "_process_chat_messages",
-                side_effect=self._process_chat_messages,
+                "_chat_inputs",
+                side_effect=self._chat_inputs,
             ):
                 async for _ in engine.stream_chat(
                     [{"role": "user", "content": "write json"}], tools=self.tools
@@ -1382,23 +1385,44 @@ class TestProcessChatMessages:
             is_partial=None,
         )
 
-    def test_prepared_prompt_stops_before_generation(self):
-        """Generation uses mlx-vlm's ids, so the prepared prompt ends here."""
+    @pytest.mark.asyncio
+    async def test_text_only_chat_generates_from_prepared_prompt(self):
+        """Text-only chats skip the MLX thread; media chats still use it."""
         engine = _make_loaded_engine()
-        engine._prepare_vision_inputs = MagicMock(
+        engine._engine = SimpleNamespace(_mlx_executor=None)
+        engine._process_chat_messages = MagicMock(
             return_value=([1, 2, 3], None, None, None, 0, [])
         )
-        kwargs = {"_prepared_prompt": ("Hello", [9, 9]), "seed": 1}
+        kwargs = {
+            "_prepared_prompt": ("Hello", [9, 9]),
+            "chat_template_kwargs": None,
+            "is_partial": None,
+            "seed": 1,
+        }
 
-        result = engine._process_chat_messages(
-            [{"role": "user", "content": "Hello"}], tools=None, kwargs=kwargs
+        result = await engine._chat_inputs(
+            [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+            None,
+            kwargs,
+        )
+
+        assert result == ([9, 9], None, None, None, 0, [])
+        assert kwargs == {"seed": 1}
+        engine._process_chat_messages.assert_not_called()
+
+        image = {"type": "image_url", "image_url": {"url": _png_data_uri(1, 1)}}
+        result = await engine._chat_inputs(
+            [{"role": "user", "content": [image]}],
+            None,
+            {"_prepared_prompt": ("Hello", [9, 9])},
         )
 
         assert result[0] == [1, 2, 3]
-        assert kwargs == {"seed": 1}
 
     def test_count_chat_tokens_matches_prepared_prompt(self):
-        engine = _make_loaded_engine()
+        engine = _make_loaded_engine(model_type="qwen2_5_vl")
+        engine._processor = MagicMock()
+        engine._processor.apply_chat_template.return_value = "Hello there"
         messages = [{"role": "user", "content": "Hello"}]
 
         prompt, token_ids = engine.prepare_chat_prompt(messages)
@@ -1468,7 +1492,7 @@ class TestProcessChatMessages:
 
         engine = _make_loaded_engine(model_type="mimo_v2_flash")
         engine._apply_chat_template = MagicMock(return_value="prompt")
-        engine._tokenizer = SimpleNamespace(encode=lambda text: [1])
+        engine._render_chat_prompt = MagicMock(return_value=("prompt", [], []))
         engine._processor = _QWEN_PROC
         engine._engine = SimpleNamespace(engine=SimpleNamespace(scheduler=object()))
         engine._preflight_or_raise_with_eviction = AsyncMock()
@@ -2795,13 +2819,16 @@ class TestFormatMessagesForVLMTemplate:
 class TestCountChatTokens:
     """Tests for VLMBatchedEngine.count_chat_tokens()."""
 
+    @staticmethod
+    def _engine(rendered):
+        engine = _make_loaded_engine(model_type="qwen2_5_vl")
+        engine._processor = MagicMock()
+        engine._processor.apply_chat_template.return_value = rendered
+        return engine
+
     def test_counts_text_tokens(self):
         """Returns token count for text messages."""
-        tokenizer = MagicMock()
-        tokenizer.apply_chat_template.return_value = "Hello World"
-        tokenizer.encode.return_value = [1, 2]
-
-        engine = _make_loaded_engine(tokenizer=tokenizer)
+        engine = self._engine("Hello World")
 
         messages = [{"role": "user", "content": "Hello World"}]
         count = engine.count_chat_tokens(messages)
@@ -2810,11 +2837,7 @@ class TestCountChatTokens:
 
     def test_strips_images_from_count(self):
         """Image parts are removed before counting tokens."""
-        tokenizer = MagicMock()
-        tokenizer.apply_chat_template.return_value = "Describe"
-        tokenizer.encode.return_value = [1]
-
-        engine = _make_loaded_engine(tokenizer=tokenizer)
+        engine = self._engine("Describe")
 
         messages = [
             {
@@ -2958,29 +2981,16 @@ class TestPartialModeVLM:
         assert "continue_final_message" not in call_kwargs
 
     @pytest.mark.asyncio
-    @pytest.mark.skipif(not HAS_MLX, reason="MLX not available")
-    @patch("mlx_vlm.utils.prepare_inputs")
-    async def test_tokenize_chat_returns_generation_path_ids(self, mock_prepare):
+    async def test_tokenize_chat_returns_generation_path_ids(self):
         """tokenize_chat returns the ids the generation render produces."""
         engine = self._vision_engine()
-        mock_prepare.return_value = {
-            "input_ids": mx.array([[7, 8, 9]]),
-            "pixel_values": None,
-        }
-        executor = ThreadPoolExecutor(max_workers=1)
-        engine._engine = SimpleNamespace(_mlx_executor=executor)
-        try:
-            token_ids = await engine.tokenize_chat(
-                self._plain_messages(), add_generation_prompt=False
-            )
-            with pytest.raises(InvalidRequestError, match="add_special_tokens"):
-                await engine.tokenize_chat(
-                    self._plain_messages(), add_special_tokens=True
-                )
-        finally:
-            executor.shutdown(wait=False)
+        token_ids = await engine.tokenize_chat(
+            self._plain_messages(), add_generation_prompt=False
+        )
+        with pytest.raises(InvalidRequestError, match="add_special_tokens"):
+            await engine.tokenize_chat(self._plain_messages(), add_special_tokens=True)
 
-        assert token_ids == [7, 8, 9]
+        assert token_ids == [0, 1]
         call_kwargs = engine._processor.apply_chat_template.call_args[1]
         assert call_kwargs["add_generation_prompt"] is False
         assert "continue_final_message" not in call_kwargs
@@ -3596,9 +3606,7 @@ class TestVLMEngineFrequencyPenalty:
             return "<prompt>", None, {}, None, 0, []
 
         try:
-            with patch.object(
-                engine, "_process_chat_messages", side_effect=_mock_process
-            ):
+            with patch.object(engine, "_chat_inputs", side_effect=_mock_process):
                 await engine.chat(
                     messages=[{"role": "user", "content": "Hello"}],
                     frequency_penalty=0.42,

@@ -85,11 +85,12 @@ from ..reasoning_effort import (
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
 from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
-from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
+from ..utils.prefix_tokens import prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
     extract_media_from_messages,
+    has_media_parts,
     image_hash_prefixes,
 )
 from ..utils.sampling import seed_request_stream
@@ -2601,12 +2602,13 @@ class VLMBatchedEngine(BaseEngine):
             install_vlm_tokenizer_protocol(self._processor.tokenizer)
 
         # Extract tokenizer from processor with deep-copy for thread safety.
-        # The processor keeps the original tokenizer for executor-thread work
-        # (_prepare_vision_inputs / prepare_inputs), while this deep copy is
-        # used on the event loop and in the worker threads that prepare chat
-        # prompts (apply_chat_template, encode), which leave padding alone.
-        # Sharing a Rust tokenizer backend with the executor's padded calls
-        # causes "RuntimeError: Already borrowed".
+        # The processor keeps the original tokenizer for the executor's padded
+        # prepare_inputs calls on media requests, while this deep copy encodes
+        # everywhere else and never pads. Worker threads also render chat
+        # prompts through the processor; only the Qwen4 (tiktoken) and ERNIE
+        # (text-only) renderers encode with its tokenizer, and neither meets a
+        # padded call. Sharing a Rust tokenizer backend with the executor's
+        # padded calls causes "RuntimeError: Already borrowed".
         # See: https://github.com/huggingface/tokenizers/issues/537
         if hasattr(self._processor, "tokenizer"):
             self._tokenizer = copy.deepcopy(self._processor.tokenizer)
@@ -4179,133 +4181,23 @@ class VLMBatchedEngine(BaseEngine):
             if extra_model_inputs.get(key) is not None
         }
 
-    def _prepare_vision_inputs(
+    def _render_chat_prompt(
         self,
         messages: list[dict[str, Any]],
-        images: list[Any],
-        audio: list | None = None,
+        num_images: int = 0,
+        num_audios: int = 0,
+        num_videos: int = 0,
         chat_template_kwargs: dict[str, Any] | None = None,
         tools: list[dict] | None = None,
         is_partial: bool | None = None,
-        videos: list[str] | None = None,
-        video_hashes: list[str] | None = None,
-    ) -> Tuple[
-        List[int],
-        Optional[mx.array],
-        Optional[Dict[str, Any]],
-        Optional[str],
-        int,
-        List[Tuple[int, str]],
-    ]:
-        """
-        Run the full VLM preprocessing pipeline:
-        1. Apply chat template with image placeholders
-        2. Tokenize and preprocess images via processor
-        3. Run vision encoder to produce merged embeddings
-        4. Compute image hash for prefix cache
+    ) -> tuple[str, list, list[tuple[int, int]]]:
+        """Render the generation prompt for messages whose media is extracted.
 
-        Args:
-            messages: Chat messages (text-only, media already extracted)
-            images: List of PIL Image objects
-            audio: List of audio data (BytesIO buffers, tuples, or numpy arrays)
-            videos: Video file paths for checkpoints with native video input
-            video_hashes: Content hashes of ``videos``, for prefix-cache identity
-            is_partial: Explicit partial-mode signal from the API server.
-                ``True``/``False`` — the server has already decided.  ``None``
-                (default) — auto-detect from ``messages`` for direct engine
-                callers.
-
-        Returns:
-            Tuple of (
-                token_ids,
-                inputs_embeds,
-                extra_kwargs,
-                image_hash,
-                image_cache_key_start,
-                image_cache_key_ranges,
-            ):
-            - token_ids: List of token IDs for BatchGenerator
-            - inputs_embeds: Merged vision+text embeddings (or None if text-only)
-            - extra_kwargs: Model-specific kwargs for language model
-            - image_hash: Image/audio identity for prefix cache
-            - image_cache_key_start: Token index where media-aware keying begins
-            - image_cache_key_ranges: Media boundaries with cumulative hashes
+        Returns ``(prompt, formatted_messages, image_message_ranges)``.
         """
         from mlx_vlm.prompt_utils import apply_chat_template, get_chat_template
-        from mlx_vlm.utils import load_audio as _load_audio
-        from mlx_vlm.utils import prepare_inputs
-
-        num_images = len(images)
-        num_audios = len(audio) if audio else 0
-        num_videos = len(videos) if videos else 0
 
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
-        text_only_name = _TEXT_ONLY_MODEL_NAMES.get(model_type)
-        if text_only_name and (num_images or num_audios or num_videos):
-            raise InvalidRequestError(
-                f"{text_only_name} is a text-only model and does not support "
-                "image, audio, or video input.",
-                field="messages",
-            )
-        if model_type == COHERE2_MOE_MODEL_TYPE and (
-            num_images > 0 or num_audios > 0
-        ):
-            raise InvalidRequestError(
-                "Cohere2 MoE is a text-only model and does not support "
-                "image or audio input.",
-                field="messages",
-            )
-        if is_qwen4_exp_model_type(model_type) and num_audios > 0:
-            raise InvalidRequestError(
-                "Qwen4-Exp supports text and image input but not audio.",
-                field="messages",
-            )
-        if (
-            is_qwen4_exp_model_type(model_type)
-            and (num_images or num_videos)
-            and "vision_tower" not in self._vlm_model
-        ):
-            raise InvalidRequestError(
-                "This checkpoint is a text-only conversion and does not support "
-                "image or video input.",
-                field="messages",
-            )
-
-        cumulative_hashes = image_hash_prefixes(images)
-        if model_type == QWEN4_EXP_MODEL_TYPE:
-            # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
-            # A new image key keeps those cached blocks from being restored.
-            cumulative_hashes = [f"{h}:mrope-hw" for h in cumulative_hashes]
-
-        # Normalize audio to numpy float32 arrays expected by processor.
-        # Request-facing string paths are rejected before this point; remaining
-        # sources are inline buffers, arrays, or (array, sample_rate) tuples.
-        if audio:
-            if any(not isinstance(a, tuple) for a in audio):
-                from ..patches.mlx_audio_compat import (
-                    ensure_mlx_audio_resample_export,
-                )
-
-                ensure_mlx_audio_resample_export()
-            feature_extractor = getattr(self._processor, "feature_extractor", None)
-            target_sample_rate = (
-                getattr(feature_extractor, "sampling_rate", 16000)
-                if feature_extractor is not None
-                else 16000
-            )
-            if not isinstance(target_sample_rate, (int, float)):
-                target_sample_rate = 16000
-            audio = [
-                _load_audio(a, target_sample_rate) if not isinstance(a, tuple) else a
-                for a in audio
-            ]
-        # Validate multi-image support
-        if num_images > 1 and model_type in SINGLE_IMAGE_ONLY_MODELS:
-            raise ValueError(
-                f"Model {model_type} does not support multi-image chat. "
-                f"Please use only 1 image."
-            )
-
         # Apply VLM-specific chat template with image placeholders.
         # Build per-message placeholders in oMLX so image-bearing turns always
         # receive image tokens, regardless of conversation history shape.
@@ -4424,6 +4316,156 @@ class VLMBatchedEngine(BaseEngine):
                     add_generation_prompt=True,
                     **template_kwargs,
                 )
+        return prompt, formatted_messages, image_message_ranges
+
+    def _text_prompt_ids(self, prompt: str) -> list[int]:
+        """Encode a rendered text-only prompt as mlx-vlm's prepare_inputs does."""
+        if isinstance(prompt, TokenizedPrompt):
+            return list(prompt.token_ids)
+        prefix_tokens = getattr(self, "_prefix_tokens", None)
+        if prefix_tokens is not None and len(prompt) >= PREFIX_TOKENS_MIN_CHARS:
+            return prefix_tokens.encode(prompt)
+        # mlx-vlm: text-only prepare_inputs adds no special tokens
+        return list(self._tokenizer(prompt, add_special_tokens=False)["input_ids"])
+
+    def _prepare_vision_inputs(
+        self,
+        messages: list[dict[str, Any]],
+        images: list[Any],
+        audio: list | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        tools: list[dict] | None = None,
+        is_partial: bool | None = None,
+        videos: list[str] | None = None,
+        video_hashes: list[str] | None = None,
+    ) -> Tuple[
+        List[int],
+        Optional[mx.array],
+        Optional[Dict[str, Any]],
+        Optional[str],
+        int,
+        List[Tuple[int, str]],
+    ]:
+        """
+        Run the full VLM preprocessing pipeline:
+        1. Apply chat template with image placeholders
+        2. Tokenize and preprocess images via processor
+        3. Run vision encoder to produce merged embeddings
+        4. Compute image hash for prefix cache
+
+        Args:
+            messages: Chat messages (text-only, media already extracted)
+            images: List of PIL Image objects
+            audio: List of audio data (BytesIO buffers, tuples, or numpy arrays)
+            videos: Video file paths for checkpoints with native video input
+            video_hashes: Content hashes of ``videos``, for prefix-cache identity
+            is_partial: Explicit partial-mode signal from the API server.
+                ``True``/``False`` — the server has already decided.  ``None``
+                (default) — auto-detect from ``messages`` for direct engine
+                callers.
+
+        Returns:
+            Tuple of (
+                token_ids,
+                inputs_embeds,
+                extra_kwargs,
+                image_hash,
+                image_cache_key_start,
+                image_cache_key_ranges,
+            ):
+            - token_ids: List of token IDs for BatchGenerator
+            - inputs_embeds: Merged vision+text embeddings (or None if text-only)
+            - extra_kwargs: Model-specific kwargs for language model
+            - image_hash: Image/audio identity for prefix cache
+            - image_cache_key_start: Token index where media-aware keying begins
+            - image_cache_key_ranges: Media boundaries with cumulative hashes
+        """
+        from mlx_vlm.utils import load_audio as _load_audio
+        from mlx_vlm.utils import prepare_inputs
+
+        num_images = len(images)
+        num_audios = len(audio) if audio else 0
+        num_videos = len(videos) if videos else 0
+
+        model_type = self.model_type or _read_config_model_type(self._model_name) or ""
+        text_only_name = _TEXT_ONLY_MODEL_NAMES.get(model_type)
+        if text_only_name and (num_images or num_audios or num_videos):
+            raise InvalidRequestError(
+                f"{text_only_name} is a text-only model and does not support "
+                "image, audio, or video input.",
+                field="messages",
+            )
+        if model_type == COHERE2_MOE_MODEL_TYPE and (
+            num_images > 0 or num_audios > 0
+        ):
+            raise InvalidRequestError(
+                "Cohere2 MoE is a text-only model and does not support "
+                "image or audio input.",
+                field="messages",
+            )
+        if is_qwen4_exp_model_type(model_type) and num_audios > 0:
+            raise InvalidRequestError(
+                "Qwen4-Exp supports text and image input but not audio.",
+                field="messages",
+            )
+        if (
+            is_qwen4_exp_model_type(model_type)
+            and (num_images or num_videos)
+            and "vision_tower" not in self._vlm_model
+        ):
+            raise InvalidRequestError(
+                "This checkpoint is a text-only conversion and does not support "
+                "image or video input.",
+                field="messages",
+            )
+
+        cumulative_hashes = image_hash_prefixes(images)
+        if model_type == QWEN4_EXP_MODEL_TYPE:
+            # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
+            # A new image key keeps those cached blocks from being restored.
+            cumulative_hashes = [f"{h}:mrope-hw" for h in cumulative_hashes]
+
+        # Normalize audio to numpy float32 arrays expected by processor.
+        # Request-facing string paths are rejected before this point; remaining
+        # sources are inline buffers, arrays, or (array, sample_rate) tuples.
+        if audio:
+            if any(not isinstance(a, tuple) for a in audio):
+                from ..patches.mlx_audio_compat import (
+                    ensure_mlx_audio_resample_export,
+                )
+
+                ensure_mlx_audio_resample_export()
+            feature_extractor = getattr(self._processor, "feature_extractor", None)
+            target_sample_rate = (
+                getattr(feature_extractor, "sampling_rate", 16000)
+                if feature_extractor is not None
+                else 16000
+            )
+            if not isinstance(target_sample_rate, (int, float)):
+                target_sample_rate = 16000
+            audio = [
+                _load_audio(a, target_sample_rate) if not isinstance(a, tuple) else a
+                for a in audio
+            ]
+        # Validate multi-image support
+        if num_images > 1 and model_type in SINGLE_IMAGE_ONLY_MODELS:
+            raise ValueError(
+                f"Model {model_type} does not support multi-image chat. "
+                f"Please use only 1 image."
+            )
+
+        prompt, formatted_messages, image_message_ranges = self._render_chat_prompt(
+            messages,
+            num_images=num_images,
+            num_audios=num_audios,
+            num_videos=num_videos,
+            chat_template_kwargs=chat_template_kwargs,
+            tools=tools,
+            is_partial=is_partial,
+        )
+        if not (images or audio or videos):
+            return self._text_prompt_ids(prompt), None, None, None, 0, []
+        template_target = self._chat_template_target(model_type)
 
         # Images with cached features and grids skip the image processor.
         fast_cached_features = None
@@ -4504,29 +4546,13 @@ class VLMBatchedEngine(BaseEngine):
             # one image per prompt. A single prompt string keeps every page.
             if model_type == "unlimited-ocr" and isinstance(prompt, str):
                 prompts = prompt
-            prefix_tokens = getattr(self, "_prefix_tokens", None)
-            if (
-                prefix_tokens is not None
-                and not images
-                and not audio
-                and not videos
-                and isinstance(prompt, str)
-                and len(prompt) >= PREFIX_TOKENS_MIN_CHARS
-            ):
-                # mlx-vlm: text-only prepare_inputs adds no special tokens
-                ids = prefix_tokens.encode(prompt)
-                inputs = {
-                    "input_ids": mx.array([ids], dtype=mx.int32),
-                    "attention_mask": mx.ones((1, len(ids)), dtype=mx.int32),
-                }
-            else:
-                inputs = prepare_inputs(
-                    self._processor,
-                    images=images if images else None,
-                    audio=audio if audio else None,
-                    videos=videos if videos else None,
-                    prompts=prompts,
-                )
+            inputs = prepare_inputs(
+                self._processor,
+                images=images if images else None,
+                audio=audio if audio else None,
+                videos=videos if videos else None,
+                prompts=prompts,
+            )
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
@@ -5402,8 +5428,7 @@ class VLMBatchedEngine(BaseEngine):
                 cached_tokens=0,
             )
 
-        loop = asyncio.get_running_loop()
-        # _process_chat_messages pops these; the tail marker needs them too.
+        # _chat_inputs pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
         (
@@ -5413,13 +5438,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region, mirroring stream_chat.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5656,12 +5675,7 @@ class VLMBatchedEngine(BaseEngine):
                 yield output
             return
 
-        # Run vision encoding on the MLX executor thread to avoid blocking
-        # the event loop.  Blocking here (synchronous mx.eval) prevents
-        # uvicorn from managing HTTP keep-alive connections, causing
-        # TransferEncodingError on the next request (issue #80).
-        loop = asyncio.get_running_loop()
-        # _process_chat_messages pops these; the tail marker needs them too.
+        # _chat_inputs pops these; the tail marker needs them too.
         ct_kwargs = kwargs.get("chat_template_kwargs")
         partial = kwargs.get("is_partial")
         (
@@ -5671,13 +5685,7 @@ class VLMBatchedEngine(BaseEngine):
             image_hash,
             image_cache_key_start,
             image_cache_key_ranges,
-        ) = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        ) = await self._chat_inputs(messages, tools, kwargs)
 
         # SpecPrefill: protect the system-prompt region from token dropping.
         self._inject_specprefill_system_end(messages, prompt, kwargs)
@@ -5810,6 +5818,39 @@ class VLMBatchedEngine(BaseEngine):
             )
         return media_messages, text_messages, images, audio, videos
 
+    async def _chat_inputs(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict] | None,
+        kwargs: dict,
+    ) -> Tuple[list[int], Any, dict | None, str | None, int, List[Tuple[int, str]]]:
+        """Generation inputs for a chat; only media requests use the MLX thread.
+
+        A text-only prompt is the one ``prepare_chat_prompt`` rendered for the
+        request checks, or is rendered here off the event loop.
+        """
+        prepared = kwargs.pop("_prepared_prompt", None)
+        if has_media_parts(messages):
+            # Vision encoding runs on the MLX executor thread. Blocking the
+            # event loop (synchronous mx.eval) prevents uvicorn from managing
+            # HTTP keep-alive connections, causing TransferEncodingError on
+            # the next request (issue #80).
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                self._engine._mlx_executor,
+                self._process_chat_messages,
+                messages,
+                tools,
+                kwargs,
+            )
+        ct_kwargs = kwargs.pop("chat_template_kwargs", None)
+        partial = kwargs.pop("is_partial", None)
+        if prepared is None:
+            prepared = await asyncio.to_thread(
+                self.prepare_chat_prompt, messages, tools, ct_kwargs, partial
+            )
+        return prepared[1], None, None, None, 0, []
+
     def _process_chat_messages(
         self,
         messages: list[dict[str, Any]],
@@ -5831,9 +5872,6 @@ class VLMBatchedEngine(BaseEngine):
 
         ct_kwargs = kwargs.pop("chat_template_kwargs", None)
         partial = kwargs.pop("is_partial", None)
-        # The ids below come from mlx-vlm's own render; the prepared prompt only
-        # covers the checks made before generation.
-        kwargs.pop("_prepared_prompt", None)
 
         # Keep VLM-capable models on one prompt-rendering path, even before the
         # first image arrives. Otherwise the conversation switches prompt families
@@ -6333,10 +6371,9 @@ class VLMBatchedEngine(BaseEngine):
     ) -> tuple[str, list[int]]:
         """Render and tokenize the text-only prompt for reuse within one request.
 
-        Unlike ``BatchedEngine``, the result never reaches generation:
-        ``_prepare_vision_inputs`` renders through mlx-vlm and encodes without
-        special tokens. It only serves the context check, the preflight and
-        thinking detection.
+        The render and the ids are those of generation, so a text-only request
+        generates from them. For a media request they serve only the context
+        check, the preflight and thinking detection.
         """
         # Extract text-only version for token counting through the same media
         # split as the real request, so video parts are not rejected here
@@ -6344,15 +6381,13 @@ class VLMBatchedEngine(BaseEngine):
         _, text_messages, _, _, _ = self._extract_request_media(messages)
 
         template_tools = convert_tools_for_template(tools) if tools else None
-        prompt = self._apply_chat_template(
+        prompt, _, _ = self._render_chat_prompt(
             text_messages,
-            template_tools,
             chat_template_kwargs=chat_template_kwargs,
+            tools=template_tools,
             is_partial=is_partial,
         )
-        return prompt, encode_prompt(
-            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
-        )
+        return str(prompt), self._text_prompt_ids(prompt)
 
     async def tokenize_chat(
         self,
@@ -6382,14 +6417,7 @@ class VLMBatchedEngine(BaseEngine):
         if add_generation_prompt is not None:
             ct_kwargs["add_generation_prompt"] = add_generation_prompt
         kwargs = {"chat_template_kwargs": ct_kwargs or None, "is_partial": is_partial}
-        loop = asyncio.get_running_loop()
-        token_ids, *_ = await loop.run_in_executor(
-            self._engine._mlx_executor,
-            self._process_chat_messages,
-            messages,
-            tools,
-            kwargs,
-        )
+        token_ids, *_ = await self._chat_inputs(messages, tools, kwargs)
         return list(token_ids)
 
     def active_request_count(self) -> int:
