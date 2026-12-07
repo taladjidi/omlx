@@ -3328,6 +3328,9 @@ class Scheduler:
                 store_tail_terminal = getattr(
                     intermediate_snapshots, "tail_terminal_token_count", None
                 ) == len(token_sequence_to_store)
+                keep_resident = (
+                    self._prefill_memory_guard and self._memory_limit_bytes > 0
+                )
                 block_table = self.block_aware_cache.store_cache(
                     request_id,
                     token_sequence_to_store,
@@ -3339,8 +3342,24 @@ class Scheduler:
                     extra_key_ranges=extra_key_ranges,
                     hot_cache_write_back=hot_cache_write_back,
                     _store_tail_terminal=store_tail_terminal,
-                    keep_resident=True,
+                    keep_resident=keep_resident,
                 )
+                if keep_resident:
+                    # Resident chains plus one prefill chunk stay under the soft limit.
+                    n = len(token_sequence_to_store)
+                    headroom = (
+                        self._memory_limit_bytes
+                        - self._current_usage_bytes(refresh_mlx_active=False)
+                        - int(
+                            self._admission_transient_bound(
+                                Scheduler._admission_charge_tokens(self, n), n
+                            )
+                        )
+                    )
+                    if self.block_aware_cache.trim_resident_prefixes(headroom):
+                        # Dropped arrays only reach the pool; Metal is cleared on
+                        # the inference thread at its next step boundary.
+                        self.request_pressure_reclaim()
                 if system_store is not None:
                     # Before the release below, so the shared blocks stay pinned.
                     self._store_system_prefix(
