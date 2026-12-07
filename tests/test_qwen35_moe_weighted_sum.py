@@ -198,3 +198,49 @@ def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):
     y_decode = block(x[:, :1])
     mx.eval(y_decode)
     assert calls["count"] == 0
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+def test_quantized_experts_route_through_affine_blocks(monkeypatch):
+    import mlx.nn as nn
+    from mlx_lm.models import qwen3_moe
+
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.patches.qwen35_moe_weighted_sum import (
+        apply_qwen35_moe_weighted_sum_patch,
+    )
+
+    if not fast.has_symbol("affine_gather_qmm_blocks"):
+        pytest.skip("affine_gather_qmm_blocks native kernel unavailable")
+
+    monkeypatch.setattr("omlx.patches.qwen35_moe_weighted_sum._MIN_TOKENS", 16)
+    args = types.SimpleNamespace(
+        hidden_size=128,
+        moe_intermediate_size=64,
+        num_experts=16,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = qwen3_moe.Qwen3MoeSparseMoeBlock(args)
+    block.set_dtype(mx.bfloat16)
+    nn.quantize(block, group_size=64, bits=4)
+    block.eval()
+    x = mx.random.normal((1, 64, 128)).astype(mx.bfloat16)
+    y_ref = qwen3_moe.Qwen3MoeSparseMoeBlock.__call__(block, x)
+    mx.eval(y_ref)
+
+    calls = {"count": 0}
+    orig_blocks = fast.affine_gather_qmm_blocks
+
+    def spy(*args, **kwargs):
+        calls["count"] += 1
+        return orig_blocks(*args, **kwargs)
+
+    monkeypatch.setattr(fast, "affine_gather_qmm_blocks", spy)
+    assert apply_qwen35_moe_weighted_sum_patch() is True
+    y = block(x)
+    mx.eval(y)
+
+    assert calls["count"] == 3
+    diff = mx.abs(y.astype(mx.float32) - y_ref.astype(mx.float32))
+    assert mx.max(diff).item() <= 2e-2
