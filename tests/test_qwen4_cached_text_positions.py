@@ -31,6 +31,7 @@ def test_complete_text_cache_hit_keeps_gathered_decode_and_verify(cached_tokens,
     scheduler = _make_scheduler()
     request = _make_request("cached-text", 40001)
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     request.cached_tokens = cached_tokens
     request.remaining_tokens = [0]
     request.prompt_cache = [MagicMock()]

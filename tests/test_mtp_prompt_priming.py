@@ -1435,6 +1435,7 @@ def test_scheduler_abort_releases_only_cancelled_request(mock_model, mock_tokeni
     scheduler.add_request(
         Request(request_id="waiting", prompt="Hello", sampling_params=SamplingParams())
     )
+    scheduler._queue_submitted()
     prepare(mock_model, "waiting", [1, 2])
     prepare(mock_model, "inserted", [3, 4])
     prompt_priming.bind_uid(mock_model, "inserted", 11)

@@ -110,6 +110,7 @@ def test_serving_stats_count_only_restored_tokens(
         sampling_params=SamplingParams(max_tokens=1),
     )
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     scheduled, rejected = scheduler._schedule_waiting()
 
     assert scheduled == [request]
@@ -134,6 +135,7 @@ def test_stateful_exact_hit_fallback_is_counted_as_a_miss(cached_scheduler):
         request_id="stateful", prompt=list(range(8)), sampling_params=SamplingParams()
     )
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     scheduler._schedule_waiting()
 
     assert request.cached_tokens == 0
@@ -152,6 +154,7 @@ def test_cold_lookup_is_counted_as_a_miss(cached_scheduler):
         request_id="cold", prompt=list(range(10, 19)), sampling_params=SamplingParams()
     )
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     scheduler._schedule_waiting()
 
     counters = scheduler._collect_cache_counters()
@@ -167,6 +170,7 @@ def test_deferred_admission_records_the_lookup_once(cached_scheduler):
         request_id="deferred", prompt=list(range(9)), sampling_params=SamplingParams()
     )
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     scheduler._specprefill_active_request_id = "other-request"
     scheduled, rejected = scheduler._schedule_waiting()
     assert scheduled == rejected == []
@@ -190,6 +194,7 @@ def test_prefill_memory_requeue_does_not_count_another_cache_hit(cached_schedule
         request_id="lookup", prompt=list(range(9)), sampling_params=SamplingParams()
     )
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     scheduler._schedule_waiting()
     counters = scheduler._collect_cache_counters()
     assert counters["prefix_hits"] == 1
@@ -215,6 +220,7 @@ def test_scheduling_fallback_counts_a_miss(cached_scheduler, fallback):
         request_id="fallback", prompt=list(range(9)), sampling_params=SamplingParams()
     )
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     scheduler._prepare_prefix_cache_for_request(request)
     assert request.cached_tokens == 8
     assert scheduler._collect_cache_counters()["prefix_hits"] == 0
@@ -278,6 +284,7 @@ def test_hit_leaving_one_token_restores_drafter_context(
         sampling_params=SamplingParams(max_tokens=1),
     )
     scheduler.add_request(request)
+    scheduler._queue_submitted()
     scheduler._schedule_waiting()
 
     assert request.cached_tokens == prompt_length - 1

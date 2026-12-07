@@ -872,6 +872,14 @@ class EngineCore:
         if system_prefix_ids:
             request.system_prefix_ids = system_prefix_ids
 
+        if isinstance(prompt, str):
+            # The scheduler would tokenize on the caller's thread, which is the
+            # event loop here.
+            request.prompt_token_ids = await asyncio.to_thread(
+                self.scheduler.tokenizer.encode, prompt
+            )
+            request.num_prompt_tokens = len(request.prompt_token_ids)
+
         # Setup output collector with stream_interval from config
         self._output_collectors[request_id] = RequestOutputCollector(aggregate=True)
         self._stream_states[request_id] = RequestStreamState(
@@ -879,39 +887,11 @@ class EngineCore:
         )
         self._finished_events[request_id] = asyncio.Event()
 
-        # Add to scheduler — route through the MLX executor so that
-        # prefix cache reconstruction (mx.load, mx.concatenate) never
-        # races with scheduler.step() on the Metal stream.  See #95.
-        #
-        # The scheduler may raise (PrefillMemoryExceededError, or other
-        # validation errors) before the request enters self.waiting. In
-        # that case the consumer in stream_outputs / generate never sees
-        # the request_id and its finally-block cleanup never fires —
-        # without the explicit cleanup below the per-rejection leak
-        # accumulates one collector + one stream_state + one
-        # asyncio.Event per refused request. Re-raise after cleanup so
-        # the typed exception still reaches the FastAPI 400 handler.
-        loop = asyncio.get_running_loop()
+        # A rejected request never reaches stream_outputs()/generate(), whose
+        # finally-block would otherwise drop the tracking created above.
         try:
-            await loop.run_in_executor(
-                self._mlx_executor, self.scheduler.add_request, request
-            )
-        except BaseException:
-            # If the caller is cancelled here (e.g. the client disconnected
-            # before the SSE stream began) — or the insert fails — the request
-            # never reaches stream_outputs()/generate()'s try/finally, so
-            # nothing would mark it finished or clean it up. The collector
-            # created above would then linger forever as a phantom the reaper
-            # cannot see (it was never stamped _finished_at), and the dashboard
-            # would show it as "Generating" indefinitely (#1154).
-            # Drop the tracking and abort any partial scheduler insert (the
-            # deferred abort is idempotent and harmless if it never landed).
-            try:
-                self.scheduler.abort_request(request_id)
-            except Exception as abort_exc:  # noqa: BLE001
-                logger.debug(
-                    f"Abort of partial insert for {request_id} failed: {abort_exc}"
-                )
+            self.scheduler.add_request(request)
+        except Exception:
             self._cleanup_request(request_id)
             raise
         self._wake_engine_loop()

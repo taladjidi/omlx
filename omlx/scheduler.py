@@ -2701,6 +2701,10 @@ class Scheduler:
         self._pending_memory_requeue = False
         self._memory_requeue_ids: set[str] = set()
 
+        # Requests accepted by add_request on any thread; step() queues them.
+        self._submitted: list[Request] = []
+        self._submit_lock = threading.Lock()
+
         # Thread-safe set for deferred aborts (main thread → executor thread)
         # CPython GIL guarantees set.add() and `x in set` are atomic.
         self._pending_abort_ids: set[str] = set()
@@ -11923,7 +11927,10 @@ class Scheduler:
 
     def add_request(self, request: Request) -> None:
         """
-        Add a new request to the scheduler.
+        Accept a new request; callable from any thread.
+
+        Validation errors raise here. The next step() queues the request on
+        the scheduler thread, so the caller never waits for a running step.
 
         Raises SchedulerQueueFullError when the waiting queue is at or above
         the configured cap (max(max_num_seqs * 4, 32)). Server layer maps
@@ -11932,68 +11939,78 @@ class Scheduler:
         Args:
             request: The request to add
         """
-        if request.request_id in self.requests:
-            raise ValueError(f"Request {request.request_id} already exists")
+        with self._submit_lock:
+            if request.request_id in self.requests or any(
+                queued.request_id == request.request_id for queued in self._submitted
+            ):
+                raise ValueError(f"Request {request.request_id} already exists")
 
-        # Cap the waiting queue so client-side polling can't accumulate
-        # unbounded work and the scheduler can apply backpressure via 503.
-        max_waiting = max(self.config.max_num_seqs * 4, 32)
-        if len(self.waiting) >= max_waiting:
-            from .exceptions import SchedulerQueueFullError
+            # Cap the waiting queue so client-side polling can't accumulate
+            # unbounded work and the scheduler can apply backpressure via 503.
+            max_waiting = max(self.config.max_num_seqs * 4, 32)
+            depth = len(self.waiting) + len(self._submitted)
+            if depth >= max_waiting:
+                from .exceptions import SchedulerQueueFullError
 
-            raise SchedulerQueueFullError(
-                current_depth=len(self.waiting),
-                max_depth=max_waiting,
-            )
-
-        # Tokenize if needed
-        if request.prompt_token_ids is None:
-            if isinstance(request.prompt, str):
-                request.prompt_token_ids = self.tokenizer.encode(request.prompt)
-            else:
-                request.prompt_token_ids = list(request.prompt)
-            request.num_prompt_tokens = len(request.prompt_token_ids)
-        # BatchGenerator.insert refuses an empty prompt inside step(), which
-        # fails every request on the engine.
-        if not request.prompt_token_ids:
-            raise InvalidRequestError(
-                "prompt must contain at least one token", field="prompt"
-            )
-        self._resolve_generation_prompt_start(request)
-        self._resolve_system_prefix_end(request)
-        if self.moe_offload_stats is not None:
-            request.moe_offload_start = self.moe_offload_stats()
-
-        if self.block_aware_cache is not None:
-            # Arm MTP boundary alignment now: a prompt shorter than a block meets
-            # its first boundary mid-decode, before any capture would arm it.
-            self._detect_boundary_snapshot_need()
-        # Prefix-cache lookup is intentionally delayed until admission. That
-        # lets a same-prefix request wait for a relevant in-flight store_cache
-        # without blocking the scheduler lane that continues decode/prefill.
-        #
-        # Keep the immediate preflight only when no prefix cache lookup can
-        # change cached_tokens. With a block-aware cache, the in-stream
-        # _preflight_memory_check runs after lookup with the final cache state.
-        if self.block_aware_cache is None:
-            request.remaining_tokens = request.prompt_token_ids
-            try:
-                self.preflight_or_raise(
-                    num_prompt_tokens=request.num_prompt_tokens,
-                    cached_tokens=request.cached_tokens or 0,
-                    request_id=request.request_id,
+                raise SchedulerQueueFullError(
+                    current_depth=depth,
+                    max_depth=max_waiting,
                 )
-            except Exception:
-                self._release_paged_cache_for_request(request.request_id)
-                raise
 
-        # Add to tracking
-        self.requests[request.request_id] = request
-        self.waiting.append(request)
+            # Tokenize if needed
+            if request.prompt_token_ids is None:
+                if isinstance(request.prompt, str):
+                    request.prompt_token_ids = self.tokenizer.encode(request.prompt)
+                else:
+                    request.prompt_token_ids = list(request.prompt)
+                request.num_prompt_tokens = len(request.prompt_token_ids)
+            # BatchGenerator.insert refuses an empty prompt inside step(), which
+            # fails every request on the engine.
+            if not request.prompt_token_ids:
+                raise InvalidRequestError(
+                    "prompt must contain at least one token", field="prompt"
+                )
+            # Prefix-cache lookup is intentionally delayed until admission. That
+            # lets a same-prefix request wait for a relevant in-flight store_cache
+            # without blocking the scheduler lane that continues decode/prefill.
+            #
+            # Keep the immediate preflight only when no prefix cache lookup can
+            # change cached_tokens. With a block-aware cache, the in-stream
+            # _preflight_memory_check runs after lookup with the final cache state.
+            if self.block_aware_cache is None:
+                request.remaining_tokens = request.prompt_token_ids
+                try:
+                    self.preflight_or_raise(
+                        num_prompt_tokens=request.num_prompt_tokens,
+                        cached_tokens=request.cached_tokens or 0,
+                        request_id=request.request_id,
+                    )
+                except Exception:
+                    self._release_paged_cache_for_request(request.request_id)
+                    raise
+            self._submitted.append(request)
 
-        logger.debug(
-            f"Added request {request.request_id} with {request.num_prompt_tokens} prompt tokens"
-        )
+    def _queue_submitted(self) -> None:
+        """Move requests accepted by add_request into the waiting queue."""
+        with self._submit_lock:
+            submitted, self._submitted = self._submitted, []
+            for request in submitted:
+                self.requests[request.request_id] = request
+        for request in submitted:
+            self._resolve_generation_prompt_start(request)
+            self._resolve_system_prefix_end(request)
+            if self.moe_offload_stats is not None:
+                request.moe_offload_start = self.moe_offload_stats()
+            if self.block_aware_cache is not None:
+                # Arm MTP boundary alignment now: a prompt shorter than a block
+                # meets its first boundary mid-decode, before any capture would
+                # arm it.
+                self._detect_boundary_snapshot_need()
+            self.waiting.append(request)
+            logger.debug(
+                f"Added request {request.request_id} with "
+                f"{request.num_prompt_tokens} prompt tokens"
+            )
 
     def set_specprefill_draft_model(
         self,
@@ -13198,7 +13215,8 @@ class Scheduler:
         indefinitely.
         """
         return bool(
-            self.waiting
+            self._submitted
+            or self.waiting
             or self.prefilling
             or self.running
             or self._pending_async_removes
@@ -16429,6 +16447,8 @@ class Scheduler:
                 self._decode_activity_key, len(self.running)
             )
 
+        # Queue new requests before aborts, so an abort finds its request.
+        self._queue_submitted()
         # Process pending aborts FIRST (thread-safe with hybrid executor)
         self._process_pending_aborts()
         self._process_pending_memory_requeue()

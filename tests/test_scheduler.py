@@ -481,6 +481,7 @@ class TestSchedulerAddRequest:
             sampling_params=SamplingParams(max_tokens=50),
         )
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         assert "test-001" in scheduler.requests
         assert request in scheduler.waiting
@@ -503,10 +504,64 @@ class TestSchedulerAddRequest:
         request.num_prompt_tokens = len(token_ids)
 
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         assert "test-002" in scheduler.requests
         assert request.prompt_token_ids == token_ids
         assert request.num_prompt_tokens == 4
+
+    def test_add_request_is_queued_by_the_next_step(self, mock_model, mock_tokenizer):
+        """add_request leaves the scheduler-thread queues to step().
+
+        It runs on the event loop while a step may be iterating them, and an
+        abort issued before that step must still find the request.
+        """
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        first = Request(
+            request_id="first", prompt=[1, 2], sampling_params=SamplingParams()
+        )
+        second = Request(
+            request_id="second", prompt=[3, 4], sampling_params=SamplingParams()
+        )
+        scheduler.add_request(first)
+        scheduler.add_request(second)
+
+        assert not scheduler.waiting and not scheduler.requests
+        assert scheduler.has_requests()
+        with pytest.raises(ValueError, match="already exists"):
+            scheduler.add_request(
+                Request(
+                    request_id="first", prompt=[5], sampling_params=SamplingParams()
+                )
+            )
+
+        scheduler.abort_request("second")
+        scheduler._queue_submitted()
+        scheduler._process_pending_aborts()
+
+        assert list(scheduler.waiting) == [first]
+        assert second.is_finished()
+
+    def test_waiting_cap_counts_submitted_requests(self, mock_model, mock_tokenizer):
+        from omlx.exceptions import SchedulerQueueFullError
+
+        scheduler = Scheduler(
+            model=mock_model,
+            tokenizer=mock_tokenizer,
+            config=SchedulerConfig(max_num_seqs=1),
+        )
+        for i in range(32):
+            scheduler.add_request(
+                Request(
+                    request_id=f"r{i}", prompt=[1], sampling_params=SamplingParams()
+                )
+            )
+
+        with pytest.raises(SchedulerQueueFullError) as exc:
+            scheduler.add_request(
+                Request(request_id="over", prompt=[1], sampling_params=SamplingParams())
+            )
+        assert exc.value.current_depth == 32
 
     def test_add_duplicate_request_raises(self, mock_model, mock_tokenizer):
         """Test adding duplicate request raises ValueError."""
@@ -548,6 +603,7 @@ class TestSchedulerAddRequest:
                 sampling_params=SamplingParams(),
             )
             scheduler.add_request(request)
+            scheduler._queue_submitted()
 
         assert len(scheduler.requests) == 5
         assert len(scheduler.waiting) == 5
@@ -1447,6 +1503,7 @@ class TestSchedulerAddRequest:
             sampling_params=SamplingParams(max_tokens=16),
         )
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         scheduled, rejected = scheduler._schedule_waiting()
 
@@ -1610,6 +1667,7 @@ class TestSchedulerAbortRequest:
             sampling_params=SamplingParams(),
         )
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         scheduler.abort_request("test-001")
         scheduler._process_pending_aborts()
@@ -1639,6 +1697,7 @@ class TestSchedulerAbortRequest:
             sampling_params=SamplingParams(),
         )
         scheduler.add_request(request)
+        scheduler._queue_submitted()
         scheduler._specprefill_active_request_id = "test-001"
 
         scheduler.abort_request("test-001")
@@ -1753,6 +1812,7 @@ class TestSchedulerAbortRequest:
             sampling_params=SamplingParams(),
         )
         scheduler.add_request(request)
+        scheduler._queue_submitted()
         scheduler.abort_request("test-001")
         scheduler._process_pending_aborts()
 
@@ -2277,6 +2337,7 @@ class TestSchedulerQueryMethods:
                 sampling_params=SamplingParams(),
             )
             scheduler.add_request(request)
+            scheduler._queue_submitted()
 
         assert scheduler.get_num_waiting() == 3
 
@@ -2306,6 +2367,7 @@ class TestSchedulerQueryMethods:
             sampling_params=SamplingParams(),
         )
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         retrieved = scheduler.get_request("test-001")
         assert retrieved is request
@@ -2342,6 +2404,7 @@ class TestSchedulerStatistics:
                 sampling_params=SamplingParams(),
             )
             scheduler.add_request(request)
+            scheduler._queue_submitted()
 
         stats = scheduler.get_stats()
 
@@ -3286,6 +3349,7 @@ class TestSchedulerRemoveFinishedRequest:
             sampling_params=SamplingParams(),
         )
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         removed = scheduler.remove_finished_request("test-001")
 
@@ -4139,6 +4203,7 @@ class TestSchedulerBoundarySnapshots:
         )
 
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         assert scheduler._boundary_snapshot_required is True
         assert mock_model._omlx_mtp_commit_align == 4

@@ -436,6 +436,7 @@ class TestPrefixCacheReconstructStream:
         request.prompt_token_ids = [1, 2, 3]
         request.num_prompt_tokens = 3
         scheduler.add_request(request)
+        scheduler._queue_submitted()
 
         def run_admission():
             worker_default = mx.default_stream(mx.gpu)
