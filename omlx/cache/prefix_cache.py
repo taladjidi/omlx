@@ -124,6 +124,11 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 # hash as the backbone block and are dropped with that block/hash lifecycle.
 _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 
+# A finished request's own KV stays resident for its conversation's next step:
+# one entry per agent at up to six parallel agents (20 KiB/token + 61 MiB of
+# GDN state each on Qwen4-35B-A3B). SSD keeps every entry durable.
+_RESIDENT_PREFIX_MAX_ENTRIES = 6
+
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
 # _settle_restored_layer). Active for restores of at least 65536 cached
@@ -242,6 +247,18 @@ class BlockCacheEntry:
     last_access: float
 
 
+@dataclass
+class _ResidentPrefix:
+    """A stored chain's live cache: KV covers at least ``tokens``, GDN ends there."""
+
+    tokens: list[int]
+    extra_keys: tuple[Any, ...] | None
+    block_ids: list[int]
+    block_hashes: list[bytes]
+    layer_cache_types: list[str]
+    layers: list[dict[str, Any]]
+
+
 class BlockAwarePrefixCache(CacheManager):
     """
     Prefix cache that uses PagedCacheManager for block-based storage.
@@ -354,6 +371,9 @@ class BlockAwarePrefixCache(CacheManager):
         # the multi-step LRU operations.
         self._mtp_prefix_snapshots: OrderedDict[bytes, tuple[int, Any]] = OrderedDict()
         self._mtp_prefix_snapshot_lock = threading.RLock()
+        # Tip hash -> the stored request's live cache (see _keep_resident_prefix).
+        self._resident_prefixes: OrderedDict[bytes, _ResidentPrefix] = OrderedDict()
+        self._resident_prefix_lock = threading.Lock()
 
         # Callback for restoring cold blocks (deprecated in paged SSD-only mode)
         # Kept for API compatibility
@@ -838,13 +858,21 @@ class BlockAwarePrefixCache(CacheManager):
         if not tokens:
             return None, tokens
 
-        # Try to find shared prefix blocks
-        shared_block_ids, shared_block_hashes, _ = self.paged_cache.find_shared_prefix(
-            tokens,
-            extra_keys=extra_keys,
-            extra_key_token_start=extra_key_token_start,
-            extra_key_ranges=extra_key_ranges,
+        resident = self._match_resident_prefix(
+            tokens, extra_keys, extra_key_token_start, extra_key_ranges
         )
+        if resident is not None:
+            shared_block_ids = resident.block_ids
+            shared_block_hashes = resident.block_hashes
+        else:
+            shared_block_ids, shared_block_hashes, _ = (
+                self.paged_cache.find_shared_prefix(
+                    tokens,
+                    extra_keys=extra_keys,
+                    extra_key_token_start=extra_key_token_start,
+                    extra_key_ranges=extra_key_ranges,
+                )
+            )
 
         if shared_block_ids:
             # Create block table for this request with shared blocks
@@ -948,6 +976,10 @@ class BlockAwarePrefixCache(CacheManager):
         """
         if self.paged_ssd_cache is None or not tokens:
             return []
+        if self._match_resident_prefix(
+            tokens, extra_keys, extra_key_token_start, extra_key_ranges
+        ):
+            return []
         _ids, hashes, _ = self.paged_cache.find_shared_prefix(
             tokens,
             extra_keys=extra_keys,
@@ -990,6 +1022,7 @@ class BlockAwarePrefixCache(CacheManager):
         _store_exact_terminal: bool = False,
         _store_tail_terminal: bool = False,
         _store_shared_tail: bool = False,
+        keep_resident: bool = False,
     ) -> BlockTable | None:
         """
         Store computed cache for future reuse.
@@ -1019,6 +1052,8 @@ class BlockAwarePrefixCache(CacheManager):
                 block; ``tokens`` must end on a snapshot in ``boundary_snapshots``.
             _store_shared_tail: The tail serves many conversations, so keep it
                 out of the tip lineage that discards superseded tails.
+            keep_resident: Keep a tail-terminal store's ``cache_data`` in
+                memory for the conversation's next request.
 
         Returns:
             BlockTable for the stored cache, or None on failure
@@ -1791,6 +1826,16 @@ class BlockAwarePrefixCache(CacheManager):
             block_table=block_table,
             last_access=time.time(),
         )
+        if (
+            keep_resident
+            and is_tensor_data
+            and _store_tail_terminal
+            and tail_in_table
+            and block_table.num_tokens == len(tokens)
+            and extra_key_token_start is None
+            and extra_key_ranges is None
+        ):
+            self._keep_resident_prefix(tokens, cache_data, block_table, extra_keys)
 
         logger.debug(
             f"Stored cache for {request_id}: "
@@ -3379,6 +3424,10 @@ class BlockAwarePrefixCache(CacheManager):
         if not HAS_MLX:
             logger.warning("Cannot reconstruct cache: MLX not available")
             return None
+
+        resident = self._take_resident_prefix(block_table)
+        if resident is not None:
+            return resident
 
         if self.paged_ssd_cache is None:
             logger.warning(
@@ -5536,12 +5585,124 @@ class BlockAwarePrefixCache(CacheManager):
         self._prefix_index.pop(block_hash, None)
         with self._mtp_prefix_snapshot_lock:
             self._mtp_prefix_snapshots.pop(block_hash, None)
+        with self._resident_prefix_lock:
+            self._resident_prefixes.pop(block_hash, None)
 
     def _on_hash_map_cleared(self) -> None:
         """Drop all prefix-index entries after a wholesale hash-map clear."""
         self._prefix_index.clear()
         with self._mtp_prefix_snapshot_lock:
             self._mtp_prefix_snapshots.clear()
+        self.drop_resident_prefixes()
+
+    def _keep_resident_prefix(
+        self,
+        tokens: list[int],
+        cache_data: list[Any],
+        block_table: BlockTable,
+        extra_keys: tuple[Any, ...] | None,
+    ) -> None:
+        """Keep a stored chain's cache arrays for the next request that extends it.
+
+        Runs on the store worker: the arrays are already evaluated and are only
+        referenced here; slicing happens on the inference thread at restore.
+        """
+        n = len(tokens)
+        names = [layer.get("class_name") for layer in cache_data]
+        if not all(
+            (name == "KVCache" and layer["state"][0].shape[2] >= n)
+            or CacheTypeRegistry.is_arrays_family(name)
+            for name, layer in zip(names, cache_data)
+        ):
+            return
+        allocated = self.paged_cache.allocated_blocks
+        blocks = [allocated.get(block_id) for block_id in block_table.block_ids]
+        if any(block is None or block.block_hash is None for block in blocks):
+            return
+        entry = _ResidentPrefix(
+            tokens=list(tokens),
+            extra_keys=extra_keys,
+            block_ids=list(block_table.block_ids),
+            block_hashes=[block.block_hash for block in blocks],
+            layer_cache_types=names,
+            layers=list(cache_data),
+        )
+        with self._resident_prefix_lock:
+            # An entry this chain extends belongs to the same conversation.
+            for tip, old in list(self._resident_prefixes.items()):
+                if len(old.tokens) <= n and tokens[: len(old.tokens)] == old.tokens:
+                    del self._resident_prefixes[tip]
+            self._resident_prefixes[entry.block_hashes[-1]] = entry
+            while len(self._resident_prefixes) > _RESIDENT_PREFIX_MAX_ENTRIES:
+                self._resident_prefixes.popitem(last=False)
+
+    def _match_resident_prefix(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None,
+        extra_key_token_start: int | None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
+    ) -> _ResidentPrefix | None:
+        """Return the resident chain that ``tokens`` strictly extends."""
+        if extra_key_token_start is not None or extra_key_ranges is not None:
+            return None
+        with self._resident_prefix_lock:
+            entries = list(self._resident_prefixes.values())
+        for entry in entries:
+            n = len(entry.tokens)
+            if (
+                len(tokens) > n
+                and entry.extra_keys == extra_keys
+                and tokens[n - 1] == entry.tokens[-1]
+                and tokens[:n] == entry.tokens
+            ):
+                return entry
+        return None
+
+    def _take_resident_prefix(self, block_table: BlockTable) -> list[Any] | None:
+        """Hand a resident chain's arrays to the request that fetched its blocks."""
+        tip = self.paged_cache.allocated_blocks.get(block_table.block_ids[-1])
+        if tip is None or tip.block_hash is None:
+            return None
+        with self._resident_prefix_lock:
+            entry = self._resident_prefixes.get(tip.block_hash)
+            if entry is None or entry.block_ids != block_table.block_ids:
+                return None
+            del self._resident_prefixes[tip.block_hash]
+        n = block_table.num_tokens
+        caches = []
+        for name, layer in zip(entry.layer_cache_types, entry.layers):
+            handler = CacheTypeRegistry.get_handler_by_class_name(name)
+            if name == "KVCache":
+                keys, values = layer["state"][:2]
+                caches.append(
+                    handler.reconstruct_cache(
+                        {"keys": keys[:, :, :n, :], "values": values[:, :, :n, :]}
+                    )
+                )
+            else:
+                caches.append(
+                    handler.reconstruct_cache(
+                        {"states": list(layer["state"])},
+                        layer.get("meta_state"),
+                        token_count=n,
+                    )
+                )
+        return caches
+
+    def drop_resident_prefixes(self, keep_tokens: list[int] | None = None) -> None:
+        """Release resident chains except the one ``keep_tokens`` extends."""
+        keep = (
+            None
+            if keep_tokens is None
+            else self._match_resident_prefix(keep_tokens, None, None, None)
+        )
+        with self._resident_prefix_lock:
+            dropped = [
+                tip for tip, e in self._resident_prefixes.items() if e is not keep
+            ]
+            for tip in dropped:
+                del self._resident_prefixes[tip]
 
     def _mtp_prefix_chain_tip(
         self,
@@ -5761,6 +5922,7 @@ class BlockAwarePrefixCache(CacheManager):
         self._prefix_index.clear()
         with self._mtp_prefix_snapshot_lock:
             self._mtp_prefix_snapshots.clear()
+        self.drop_resident_prefixes()
         # Session-scoped lineage state is tied to the block lifecycle: with
         # every block wiped, stale entries would misclassify freshly stored
         # blocks during recovery — e.g. a surviving store-tip hash makes the
