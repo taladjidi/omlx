@@ -1295,8 +1295,7 @@ def test_prefill_reserve_sizes_growing_caches_once():
 
     with patch.object(sched_mod, "_sync_and_clear_cache") as clear:
         assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
-    # One release per grown cache, so a restored prefix is never held twice.
-    assert clear.call_count == 3
+    assert clear.call_count == 1
     for c in (kv, inner):
         assert c.keys.shape[2] == c.values.shape[2] == 768
         assert c.offset == 3
@@ -1308,6 +1307,23 @@ def test_prefill_reserve_sizes_growing_caches_once():
     kv.update_and_fetch(keys, keys)
     assert kv.keys is buffer
     assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 0
+
+
+@pytest.mark.parametrize(("slack", "clears"), [(0, 1), (1, 3)])
+def test_prefill_reserve_releases_per_cache_only_near_the_target(slack, clears):
+    """A reserve that fits with the prefix counted as new memory releases the
+    pool once; one byte closer, the prefix is loaded and measured first and
+    each cache's old buffers go back before the next cache grows."""
+    _, kv, inner, _, pool, caches = _filled_caches()
+    per_token = (kv.keys.nbytes + kv.values.nbytes) // kv.keys.shape[2]
+    total = 2 * (768 - 256) * per_token + pool.prefill_capacity_bytes(600)
+    held = sum(c.keys.nbytes + c.values.nbytes for c in (kv, inner))
+    ns = _reserve_ctx(current=10 * _GB - total - held + slack, cap=10 * _GB)
+
+    with patch.object(sched_mod, "_sync_and_clear_cache") as clear:
+        assert Scheduler._reserve_prefill_capacity(ns, caches, 600) == 3
+    assert clear.call_count == clears
+    assert kv.keys.shape[2] == inner.keys.shape[2] == 768
 
 
 def test_prefill_reserve_adds_decode_headroom_for_long_prompts():
