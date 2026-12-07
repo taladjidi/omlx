@@ -29,6 +29,17 @@ def has_symbol(name: str) -> bool:
     return hasattr(_ext, name)
 
 
+def cache_io() -> Any:
+    """The SSD cache file I/O submodule of the native extension."""
+    module = getattr(_ext, "cache_io", None)
+    if module is None:
+        raise RuntimeError(
+            "the SSD cache needs the native quant_matmul extension (cache_io); "
+            "build it with `make dev`, not `make dev-no-kernels`"
+        ) from _IMPORT_ERROR
+    return module
+
+
 def share_command_queue(stream) -> int | None:
     """Move the calling thread's encoder for ``stream`` onto the shared queue.
 

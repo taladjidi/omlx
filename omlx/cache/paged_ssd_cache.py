@@ -54,6 +54,8 @@ try:
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
+    from ..custom_kernels.quant_matmul.fast import cache_io as _cache_io
+
     HAS_MLX = True
 except ImportError:
     HAS_MLX = False
@@ -1110,20 +1112,10 @@ def _write_safetensors_no_mx(
     pad = (8 - len(header_json) % 8) % 8
     header_json += b" " * pad
 
-    with open(path, "wb") as f:
-        f.write(struct.pack("<Q", len(header_json)))
-        f.write(header_json)
-        for d in all_data:
-            f.write(d)
-        # Durable before any caller renames this file into place (all four
-        # call sites across paged_ssd_cache.py and boundary_snapshot_store.py
-        # write to a *_tmp.safetensors path and rename/replace it into the
-        # final name right after this returns). Without this, a crash or
-        # power loss between close() and the rename can leave the temp file's
-        # data only in the OS page cache -- the rename still lands, but the
-        # file it points at can read back as truncated/zero-filled garbage.
-        f.flush()
-        os.fsync(f.fileno())
+    # Native write and fsync before close: every caller renames this temp
+    # file into place right after, and the data must be on disk by then.
+    header = struct.pack("<Q", len(header_json)) + header_json
+    _cache_io().write_file(path, [header, *all_data])
 
     return 8 + len(header_json) + offset
 
@@ -1933,6 +1925,8 @@ class PagedSSDCacheManager(CacheManager):
                 file/index API itself remains available only in SSD-backed
                 mode; split blocks use format version 5.
         """
+        if cache_dir is not None and not hot_cache_only:
+            _cache_io()  # fail at startup, not in the writer thread
         self._cache_dir = cache_dir
         self._auto_size = auto_size
         self._max_size = max_size_bytes
@@ -4703,31 +4697,15 @@ class PagedSSDCacheManager(CacheManager):
         return files
 
     @staticmethod
-    def warm_files(
-        files: list[tuple[Path, int]],
-        stop: threading.Event,
-        chunk_bytes: int = 8 * 1024**2,
-    ) -> tuple[int, int]:
-        """Read ``files`` once so that the OS page cache holds them.
+    def warm_files(files: list[tuple[Path, int]], stop: Any) -> tuple[int, int, int]:
+        """Bring ``files`` into the OS page cache, in native code without the GIL.
 
-        Plain file I/O without MLX, so it can run beside inference. Returns
-        the number of files and bytes read. Stops early once ``stop`` is set.
+        Reads only the pages the page cache lacks, so it can run beside
+        inference. Returns (files done, bytes read, bytes already cached).
+        Stops early once the native ``stop`` flag is set; files it cannot
+        open or read are skipped.
         """
-        view = memoryview(bytearray(chunk_bytes))
-        n_files = 0
-        n_bytes = 0
-        for path, _size in files:
-            try:
-                with open(path, "rb", buffering=0) as f:
-                    while got := f.readinto(view):
-                        n_bytes += got
-                        if stop.is_set():
-                            return n_files, n_bytes
-            except OSError as exc:
-                logger.debug("SSD prefetch skipped %s: %s", path, exc)
-                continue
-            n_files += 1
-        return n_files, n_bytes
+        return _cache_io().warm_files([str(path) for path, _size in files], stop)
 
     def get_block_metadata(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
         """

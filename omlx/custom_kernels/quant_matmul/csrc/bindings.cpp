@@ -26,6 +26,9 @@ void register_bindings(nb::module_& m);
 namespace omlx::ple_rows {
 void register_bindings(nb::module_& m);
 }
+namespace omlx::cache_io {
+void register_bindings(nb::module_& m);
+}
 
 NB_MODULE(_ext, m) {
   m.doc() = "Native quantized matmul and ANE offload kernels for oMLX";
@@ -138,6 +141,7 @@ NB_MODULE(_ext, m) {
 
   omlx::moe_staging::register_bindings(m);
   omlx::ple_rows::register_bindings(m);
+  omlx::cache_io::register_bindings(m);
 
   m.def(
       "share_command_queue",
