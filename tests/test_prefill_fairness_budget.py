@@ -274,6 +274,7 @@ def test_short_external_prefills_share_admission_debt(clock, ane_prefill):
     requests = [make_request(request_id, 3) for request_id in ("short-a", "short-b")]
     for request in requests:
         scheduler.add_request(request)
+        scheduler._queue_submitted()
     forwarded = []
 
     def forward(tokens, **kwargs):

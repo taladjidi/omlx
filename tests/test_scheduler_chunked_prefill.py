@@ -902,6 +902,7 @@ class TestScheduleWaitingChunkedFork:
         sched = _make_scheduler(chunked_prefill=chunked, step_size=step_size)
         req = _make_request("r1", n_tokens=n_tokens)
         sched.add_request(req)
+        sched._queue_submitted()
         return sched, req
 
     def test_short_prompt_stays_on_normal_path(self):
@@ -949,6 +950,7 @@ class TestScheduleWaitingChunkedFork:
 
         queued = _make_request("queued", n_tokens=10)
         sched.add_request(queued)
+        sched._queue_submitted()
 
         with patch.object(sched, "_begin_prefill") as mock_begin:
             scheduled, rejected = sched._schedule_waiting()
@@ -1228,6 +1230,7 @@ class TestPrefillRejectionReleasesPagedCache:
         sched.block_aware_cache.fetch_cache.return_value = (None, [0, 1, 2])
         req = _make_request("oom-direct", n_tokens=3)
         sched.add_request(req)
+        sched._queue_submitted()
         sched.block_aware_cache.reset_mock()
 
         with patch.object(
@@ -1247,6 +1250,7 @@ class TestPrefillRejectionReleasesPagedCache:
         sched.block_aware_cache.fetch_cache.return_value = (None, list(range(10)))
         req = _make_request("oom-first-chunk", n_tokens=10)
         sched.add_request(req)
+        sched._queue_submitted()
         sched.block_aware_cache.reset_mock()
 
         with patch.object(
@@ -1274,6 +1278,7 @@ class TestPrefillRejectionReleasesPagedCache:
         sched.block_aware_cache.fetch_cache.return_value = (None, list(range(5)))
         req = _make_request("oom-preflight", n_tokens=5)
         sched.add_request(req)
+        sched._queue_submitted()
         sched.block_aware_cache.reset_mock()
 
         from omlx.scheduler import _PreflightRejection
@@ -1314,6 +1319,7 @@ class TestFirstChunkEvictionPreservesPrefix:
         sched.block_aware_cache.fetch_cache.return_value = (None, list(range(100)))
         req = _make_request("evict-first-chunk", n_tokens=100)
         sched.add_request(req)
+        sched._queue_submitted()
         sched.block_aware_cache.reset_mock()
 
         # Simulate the state _prepare_prefix_cache_for_request leaves after a
@@ -1381,6 +1387,7 @@ class TestScheduleWaitingSpecPrefillGuard:
         req = _make_request("spec-2", n_tokens=10)
         req.specprefill_indices = mx.array([0, 2, 4])
         sched.add_request(req)
+        sched._queue_submitted()
 
         with patch.object(sched, "_do_external_prefill") as mock_ep:
             scheduled, rejected = sched._schedule_waiting()
@@ -1397,6 +1404,7 @@ class TestScheduleWaitingSpecPrefillGuard:
 
         req = _make_request("normal", n_tokens=10)
         sched.add_request(req)
+        sched._queue_submitted()
 
         with patch.object(sched, "_do_external_prefill") as mock_ep:
             scheduled, rejected = sched._schedule_waiting()
@@ -1509,6 +1517,7 @@ class TestPrefillCleanupUsesEngineStream:
         sched = self._engine_scheduler()
         req = _make_request("r1", n_tokens=10)  # > step_size + 1 → chunked fork
         sched.add_request(req)
+        sched._queue_submitted()
         streams, recording = self._recorder()
 
         with (
@@ -1531,6 +1540,7 @@ class TestPrefillCleanupUsesEngineStream:
         sched = self._engine_scheduler()
         req = _make_request("r1", n_tokens=10)
         sched.add_request(req)
+        sched._queue_submitted()
         streams, recording = self._recorder()
 
         with (
@@ -1553,6 +1563,7 @@ class TestPrefillCleanupUsesEngineStream:
         sched = self._engine_scheduler()
         req = _make_request("r1", n_tokens=3)  # short → normal prefill path
         sched.add_request(req)
+        sched._queue_submitted()
         streams, recording = self._recorder()
 
         with (
@@ -1572,6 +1583,7 @@ class TestPrefillCleanupUsesEngineStream:
         sched = self._engine_scheduler()
         req = _make_request("r1", n_tokens=3)
         sched.add_request(req)
+        sched._queue_submitted()
         streams, recording = self._recorder()
 
         with (
@@ -2614,6 +2626,7 @@ def test_schedule_waiting_admits_text_prompts_for_packed_prefill(
     req = _make_request("short", n_tokens=3)
     req.packed_prefill_excluded = excluded
     sched.add_request(req)
+    sched._queue_submitted()
     state = _make_prefill_state(sched, req, 2)
     aborted = _PrefillAbortedError([], 0)
     with (
@@ -2679,9 +2692,11 @@ def test_fairness_packs_a_short_prompt_only_with_a_possible_companion(
     monkeypatch.setattr(sched, "_prefill_step_size_for_progress", lambda *args: 4)
     req = _make_request("short", n_tokens=n_tokens)
     sched.add_request(req)
+    sched._queue_submitted()
     companion = _make_request("companion", n_tokens=3)
     if peer == "waiting":
         sched.add_request(companion)
+        sched._queue_submitted()
     elif peer == "prefilling":
         sched.prefilling.append(companion)
         sched._prefill_states[companion.request_id] = _make_prefill_state(

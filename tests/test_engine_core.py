@@ -337,6 +337,30 @@ class TestEngineCoreAddRequest:
                 engine.close()
 
     @pytest.mark.asyncio
+    async def test_add_request_does_not_wait_for_the_mlx_thread(
+        self, mock_model, mock_tokenizer
+    ):
+        """A new request is accepted while the MLX executor runs a step."""
+        with patch("omlx.engine_core.get_registry") as mock_registry:
+            mock_registry.return_value.acquire.return_value = True
+            engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
+            release = threading.Event()
+            try:
+                await engine.start()
+                busy = engine._mlx_executor.submit(release.wait, 10)
+
+                request_id = await asyncio.wait_for(
+                    engine.add_request(prompt="Hello"), timeout=5
+                )
+
+                assert not busy.done()
+                assert request_id in engine._output_collectors
+            finally:
+                release.set()
+                await engine.stop()
+                engine.close()
+
+    @pytest.mark.asyncio
     async def test_add_request_with_custom_id(self, mock_model, mock_tokenizer):
         """Test add_request() uses provided request ID."""
         with patch("omlx.engine_core.get_registry") as mock_registry:
@@ -381,11 +405,9 @@ class TestEngineCoreAddRequest:
     async def test_add_request_cleans_up_if_scheduler_insert_fails(
         self, mock_model, mock_tokenizer
     ):
-        """If the scheduler insert fails/cancels after the collector is created,
-        add_request must drop the tracking (and abort) so no phantom collector
-        leaks that the reaper can't see — it was never stamped finished
-        (#1154). BaseException in the guard also covers the real
-        trigger: CancelledError when a client disconnects before streaming."""
+        """If the scheduler insert fails after the collector is created,
+        add_request must drop the tracking so no phantom collector leaks that
+        the reaper can't see — it was never stamped finished (#1154)."""
         with patch("omlx.engine_core.get_registry") as mock_registry:
             mock_registry.return_value.acquire.return_value = True
             engine = EngineCore(model=mock_model, tokenizer=mock_tokenizer)
@@ -394,7 +416,6 @@ class TestEngineCoreAddRequest:
                 engine.scheduler.add_request = MagicMock(
                     side_effect=RuntimeError("insert boom")
                 )
-                engine.scheduler.abort_request = MagicMock(return_value=True)
 
                 with pytest.raises(RuntimeError):
                     await engine.add_request(prompt="Hello")
@@ -404,8 +425,6 @@ class TestEngineCoreAddRequest:
                 assert engine._stream_states == {}
                 assert engine._finished_events == {}
                 assert engine._finished_at == {}
-                # The partial scheduler insert was aborted (idempotent).
-                engine.scheduler.abort_request.assert_called_once()
             finally:
                 await engine.stop()
                 engine.close()
@@ -522,6 +541,7 @@ class TestEngineCoreAbortRequest:
                 engine.scheduler.has_requests = lambda: False
 
                 request_id = await engine.add_request(prompt="Hello")
+                engine.scheduler._queue_submitted()
 
                 # Request should be in scheduler waiting
                 assert request_id in engine.scheduler.requests
@@ -1335,6 +1355,7 @@ class TestEngineCoreAbortAllRequests:
                 engine.scheduler.has_requests = lambda: False
                 done_id = await engine.add_request(prompt="Hello")
                 live_id = await engine.add_request(prompt="World")
+                engine.scheduler._queue_submitted()
                 engine.scheduler.requests[done_id].set_finished(
                     RequestStatus.FINISHED_LENGTH_CAPPED
                 )

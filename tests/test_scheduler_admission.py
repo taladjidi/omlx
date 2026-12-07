@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for scheduler admission control (queue depth cap + admission_paused)."""
 
+import threading
 from collections import deque
 from unittest.mock import MagicMock
 
@@ -22,6 +23,8 @@ def scheduler():
     s.config = MagicMock(max_num_seqs=8)
     s.waiting = deque()
     s.requests = {}
+    s._submitted = []
+    s._submit_lock = threading.Lock()
     return s
 
 
