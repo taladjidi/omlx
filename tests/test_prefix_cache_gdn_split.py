@@ -1278,6 +1278,28 @@ def test_resident_tail_restores_without_ssd_then_from_ssd_after_restart(tmp_path
         assert prefix.reconstruct_cache(again) is not None
         assert ssd_loads.call_count > 0 and loads
         prefix.release_cache("agent-step-2b")
+
+        # A chain that fits stays; past the byte budget it goes and SSD serves.
+        stored = prefix.store_cache(
+            request_id,
+            tokens,
+            cache_data,
+            boundary_snapshots=provider,
+            _store_tail_terminal=True,
+            keep_resident=True,
+        )
+        prefix.paged_cache.release_for_eviction(stored.block_ids)
+        prefix.clear_request_entry(request_id)
+        assert prefix.trim_resident_prefixes(0) == 0
+        assert prefix.trim_resident_prefixes(-1) == sum(
+            a.nbytes for layer in cache_data for a in layer["state"]
+        )
+        loads.clear()
+        ssd_loads.reset_mock()
+        evicted, _ = prefix.fetch_cache("agent-step-2c", tokens + [99])
+        assert prefix.reconstruct_cache(evicted) is not None
+        assert ssd_loads.call_count > 0 and loads
+        prefix.release_cache("agent-step-2c")
     finally:
         boundary.shutdown()
         ssd.close()
