@@ -59,7 +59,6 @@ from .cache.observability import BoundarySnapshotDiagnostics, CacheRateTracker
 from .cache.paged_cache import PagedCacheManager
 from .cache.pooling_delta import compact_pooling_cache_snapshot
 from .cache.prefix_cache import (
-    _RESTORE_POOL_FLUSH_BYTES,
     BlockAwarePrefixCache,
     cachelist_pm_member_plan,
 )
@@ -578,6 +577,14 @@ logger = logging.getLogger(__name__)
 
 CACHE_PROBE_SEQS = 32  # recent stored sequences the divergence probe keeps: 2 x max_concurrent_requests (16); int32, ~512 KB per 128K-token sequence
 PREFIX_COMPARE_CHUNK = 2048  # tokens per vectorised compare step; bounds work on early divergence
+# Pool bound while joining, merging or filtering batch caches, in bytes. Every
+# join frees the whole old batch: under the 4GiB restore bound the donors of
+# about ten layers piled up in the pool. One Qwen4-35B-A3B full-attention layer
+# of six 32K-token rows is 0.375GiB (2 KV heads x 256 x bf16 x K,V), so this
+# clears about once per layer. Measured 2026-12-07 on a 6-agent 32K step, 8
+# steps per side: peak footprint 33.5-34.3GB -> 31.0-31.7GB, mean step
+# 23.4s -> 23.3s, pool clears per step 80-86 -> 125-148.
+_JOIN_POOL_FLUSH_BYTES = 256 * 1024**2
 
 
 def _as_int32(x: Sequence[int] | np.ndarray) -> np.ndarray:
@@ -1197,7 +1204,7 @@ def _eval_cache_layer(layer: Any) -> None:
         state = None
     if state is not None:
         mx.eval(state)
-    BlockAwarePrefixCache._flush_restore_pool_if_over(_RESTORE_POOL_FLUSH_BYTES)
+    BlockAwarePrefixCache._flush_restore_pool_if_over(_JOIN_POOL_FLUSH_BYTES)
 
 
 def _patched_extend_cache(cache_a, cache_b):

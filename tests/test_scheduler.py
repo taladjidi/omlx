@@ -9577,6 +9577,43 @@ def test_batch_filter_rebuilds_one_layer_at_a_time(monkeypatch):
     assert batch.uids == [1, 2]
 
 
+class _PoolAfterEachLayer:
+    """Calls scheduler._eval_cache_layer and records the Metal pool size it leaves."""
+
+    def __init__(self, eval_layer):
+        self.eval_layer = eval_layer
+        self.sizes = []
+
+    def __call__(self, layer):
+        self.eval_layer(layer)
+        mx.synchronize()
+        self.sizes.append(mx.get_cache_memory())
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal buffer pool")
+def test_merge_keeps_donor_pool_under_join_bound(monkeypatch):
+    # 2 requests x 32 layers x 16MiB (K + V): 1GiB of donors, 4x the join bound.
+    requests = []
+    for _ in range(2):
+        layers = []
+        for _ in range(32):
+            c = KVCache()
+            k = mx.random.normal((1, 8, 4096, 128)).astype(mx.bfloat16)
+            c.update_and_fetch(k, k)
+            layers.append(c)
+        requests.append(layers)
+    mx.eval([_cache_arrays(r) for r in requests])
+    donor_layer = sum(x.nbytes for r in requests for x in _cache_arrays(r[:1]))
+    pool = _PoolAfterEachLayer(scheduler_module._eval_cache_layer)
+    monkeypatch.setattr(scheduler_module, "_eval_cache_layer", pool)
+    mx.synchronize()
+    mx.clear_cache()
+    merged = scheduler_module._patched_merge_caches(requests)
+    assert len(merged) == 32
+    assert len(pool.sizes) == 32
+    assert max(pool.sizes) <= scheduler_module._JOIN_POOL_FLUSH_BYTES + donor_layer
+
+
 def test_finished_row_copy_lets_the_old_batch_free():
     batch = []
     for _ in range(4):
