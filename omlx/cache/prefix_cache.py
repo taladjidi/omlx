@@ -256,6 +256,8 @@ class _ResidentPrefix:
     layer_cache_types: list[str]
     layers: list[dict[str, Any]]
     nbytes: int
+    # The request whose fetch matched this chain; only it takes the arrays.
+    taker: str | None = None
 
 
 class BlockAwarePrefixCache(CacheManager):
@@ -861,6 +863,7 @@ class BlockAwarePrefixCache(CacheManager):
             tokens, extra_keys, extra_key_token_start, extra_key_ranges
         )
         if resident is not None:
+            resident.taker = request_id
             shared_block_ids = resident.block_ids
             shared_block_hashes = resident.block_hashes
         else:
@@ -5654,6 +5657,35 @@ class BlockAwarePrefixCache(CacheManager):
                 freed += self._resident_prefixes.popitem(last=False)[1].nbytes
         return freed
 
+    def resident_prefix_bytes(self) -> int:
+        """Bytes held by resident chains; every one can go before an admission."""
+        with self._resident_prefix_lock:
+            return sum(entry.nbytes for entry in self._resident_prefixes.values())
+
+    def displace_resident_prefixes(
+        self,
+        tokens: list[int],
+        extra_keys: tuple[Any, ...] | None,
+        extra_key_token_start: int | None,
+        extra_key_ranges: list[tuple[int, tuple[Any, ...]]] | None,
+    ) -> int:
+        """Give a request that takes no resident chain the oldest chains' memory.
+
+        Drops chains oldest first until their stored tokens cover ``tokens``.
+        Returns the bytes dropped.
+        """
+        if self._match_resident_prefix(
+            tokens, extra_keys, extra_key_token_start, extra_key_ranges
+        ):
+            return 0
+        displaced = freed = 0
+        with self._resident_prefix_lock:
+            while self._resident_prefixes and displaced < len(tokens):
+                entry = self._resident_prefixes.popitem(last=False)[1]
+                displaced += len(entry.tokens)
+                freed += entry.nbytes
+        return freed
+
     def _match_resident_prefix(
         self,
         tokens: list[int],
@@ -5684,7 +5716,11 @@ class BlockAwarePrefixCache(CacheManager):
             return None
         with self._resident_prefix_lock:
             entry = self._resident_prefixes.get(tip.block_hash)
-            if entry is None or entry.block_ids != block_table.block_ids:
+            if (
+                entry is None
+                or entry.taker != block_table.request_id
+                or entry.block_ids != block_table.block_ids
+            ):
                 return None
             del self._resident_prefixes[tip.block_hash]
         n = block_table.num_tokens
@@ -5709,8 +5745,11 @@ class BlockAwarePrefixCache(CacheManager):
                 )
         return caches
 
-    def drop_resident_prefixes(self, keep_tokens: list[int] | None = None) -> None:
-        """Release resident chains except the one ``keep_tokens`` extends."""
+    def drop_resident_prefixes(self, keep_tokens: list[int] | None = None) -> int:
+        """Release resident chains except the one ``keep_tokens`` extends.
+
+        Returns the bytes dropped.
+        """
         keep = (
             None
             if keep_tokens is None
@@ -5720,8 +5759,7 @@ class BlockAwarePrefixCache(CacheManager):
             dropped = [
                 tip for tip, e in self._resident_prefixes.items() if e is not keep
             ]
-            for tip in dropped:
-                del self._resident_prefixes[tip]
+            return sum(self._resident_prefixes.pop(tip).nbytes for tip in dropped)
 
     def _mtp_prefix_chain_tip(
         self,
