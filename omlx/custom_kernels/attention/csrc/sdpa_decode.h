@@ -2,6 +2,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 
 #include "mlx/array.h"
 #include "mlx/stream.h"
@@ -30,6 +31,29 @@ mx::array sdpa_decode(
     bool causal,
     const std::optional<mx::array>& mask = std::nullopt,
     const std::optional<mx::array>& sinks = std::nullopt,
+    mx::StreamOrDevice s = {});
+
+// Row b of q (T, H, 1, D) attends keys tokens[b, 0:lengths[b]] of the
+// batch-one k/v (1, Hk, L, D), read in place, bit for bit as sdpa_decode on
+// those rows gathered into (1, Hk, lengths[b], D): the same split-K kernels
+// with the split that call would use. tokens is int32 (T, W), every entry
+// read in [0, L) (the caller's selection guarantees it). Supported only when
+// every length takes the split-K kernels with one split.
+bool sdpa_decode_rows_supported(
+    const mx::array& q,
+    const mx::array& k,
+    const mx::array& v,
+    const mx::array& tokens,
+    const std::vector<int>& lengths,
+    mx::StreamOrDevice s = {});
+
+mx::array sdpa_decode_rows(
+    const mx::array& q,
+    const mx::array& k,
+    const mx::array& v,
+    const mx::array& tokens,
+    float scale,
+    const std::vector<int>& lengths,
     mx::StreamOrDevice s = {});
 
 } // namespace omlx::attention

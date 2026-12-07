@@ -2,6 +2,7 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/variant.h>
+#include <nanobind/stl/vector.h>
 
 #include "block_mask_attention.h"
 #include "compressed_sparse_attention.h"
@@ -152,5 +153,24 @@ NB_MODULE(_ext, m) {
       "causal"_a,
       "mask"_a = nb::none(),
       "sinks"_a = nb::none(),
+      "stream"_a = nb::none());
+  m.def(
+      "sdpa_decode_rows_supported",
+      &omlx::attention::sdpa_decode_rows_supported,
+      "q"_a,
+      "k"_a,
+      "v"_a,
+      "tokens"_a,
+      "lengths"_a,
+      "stream"_a = nb::none());
+  m.def(
+      "sdpa_decode_rows",
+      &omlx::attention::sdpa_decode_rows,
+      "q"_a,
+      "k"_a,
+      "v"_a,
+      "tokens"_a,
+      "scale"_a,
+      "lengths"_a,
       "stream"_a = nb::none());
 }

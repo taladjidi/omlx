@@ -12,6 +12,9 @@ constant bool bool_mask [[function_constant(23)]];
 constant bool float_mask [[function_constant(24)]];
 constant bool has_sinks [[function_constant(25)]];
 constant int blocks [[function_constant(26)]];
+// sdpa_decode_rows: query row b attends keys row_tokens[b, 0:lengths[b]] of
+// the batch-one K/V, read in place (no gathered copy).
+constant bool has_rows [[function_constant(27)]];
 
 // Load N contiguous elements of type T with as few (and as wide) loads as
 // possible. The address must be aligned to N * sizeof(T) bytes (capped at 16
@@ -299,7 +302,7 @@ template <typename T, int D, int V = D>
     device float* out [[buffer(3)]],
     device float* sums [[buffer(4)]],
     device float* maxs [[buffer(5)]],
-    const constant int& N [[buffer(7)]],
+    const constant int& N_all [[buffer(7)]],
     const constant size_t& k_head_stride [[buffer(8)]],
     const constant size_t& k_seq_stride [[buffer(9)]],
     const constant size_t& v_head_stride [[buffer(10)]],
@@ -314,6 +317,9 @@ template <typename T, int D, int V = D>
     const constant int& mask_head_stride
     [[buffer(17), function_constant(has_mask)]],
     const device T* sinks [[buffer(18), function_constant(has_sinks)]],
+    const constant int* lengths [[buffer(19), function_constant(has_rows)]],
+    const device int* row_tokens [[buffer(20), function_constant(has_rows)]],
+    const constant int& row_stride [[buffer(21), function_constant(has_rows)]],
     uint3 tptg [[threads_per_threadgroup]],
     uint3 tidtg [[thread_position_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -348,15 +354,25 @@ template <typename T, int D, int V = D>
 
   queries += q_offset * D + simd_lid * qk_per_thread;
 
+  const int N = has_rows ? lengths[batch_idx] : N_all;
+
   // Each block processes a contiguous chunk of the KV sequence.
   const int chunk = (N + blocks - 1) / blocks;
   const int k_start = block_idx * chunk;
   const int k_end = min(N, k_start + chunk);
 
-  const int kv_batch_head_idx = batch_idx * num_kv_heads + kv_head_idx;
-  keys += kv_batch_head_idx * k_head_stride + k_start * k_seq_stride +
+  // Rows: K/V have batch one and key i of the chunk is token tok[i].
+  const device int* tok = nullptr;
+  if (has_rows) {
+    tok = row_tokens + batch_idx * row_stride + k_start;
+  }
+  const int kv_batch_head_idx =
+      has_rows ? kv_head_idx : batch_idx * num_kv_heads + kv_head_idx;
+  keys += kv_batch_head_idx * k_head_stride +
+      (has_rows ? 0 : k_start * k_seq_stride) +
       simd_lid * qk_per_thread;
-  values += kv_batch_head_idx * v_head_stride + k_start * v_seq_stride +
+  values += kv_batch_head_idx * v_head_stride +
+      (has_rows ? 0 : k_start * v_seq_stride) +
       simd_lid * v_per_thread;
   out += o_offset * blocks * V + block_idx * V + simd_lid * v_per_thread;
   if (bool_mask) {
@@ -395,7 +411,10 @@ template <typename T, int D, int V = D>
     bool use_key[TK];
 #pragma unroll
     for (int t = 0; t < TK; t++) {
-      load_vec<T, qk_per_thread>(ks[t], keys + t * int(k_seq_stride));
+      load_vec<T, qk_per_thread>(
+          ks[t],
+          has_rows ? keys + size_t(tok[t]) * k_seq_stride
+                   : keys + t * int(k_seq_stride));
     }
 #pragma unroll
     for (int t = 0; t < TK; t++) {
@@ -430,7 +449,10 @@ template <typename T, int D, int V = D>
     thread T vs[TK][v_per_thread];
 #pragma unroll
     for (int t = 0; t < TK; t++) {
-      load_vec<T, v_per_thread>(vs[t], values + t * int(v_seq_stride));
+      load_vec<T, v_per_thread>(
+          vs[t],
+          has_rows ? values + size_t(tok[t]) * v_seq_stride
+                   : values + t * int(v_seq_stride));
     }
 
     // Rescale the accumulators only when the running max actually increased
@@ -455,8 +477,12 @@ template <typename T, int D, int V = D>
     }
 
     // Move the pointers to the next tile
-    keys += TK * int(k_seq_stride);
-    values += TK * int(v_seq_stride);
+    if (has_rows) {
+      tok += TK;
+    } else {
+      keys += TK * int(k_seq_stride);
+      values += TK * int(v_seq_stride);
+    }
     if (bool_mask) {
       bmask += TK * mask_kv_seq_stride;
     }
@@ -478,7 +504,8 @@ template <typename T, int D, int V = D>
     if (use_key) {
       // Compute the i-th score
       thread T k[qk_per_thread];
-      load_vec<T, qk_per_thread>(k, keys);
+      load_vec<T, qk_per_thread>(
+          k, has_rows ? keys + size_t(tok[0]) * k_seq_stride : keys);
       U score = 0;
       for (int j = 0; j < qk_per_thread; j++) {
         score += q[j] * static_cast<U>(k[j]);
@@ -499,15 +526,20 @@ template <typename T, int D, int V = D>
 
       // Update the output accumulator
       thread T vt[v_per_thread];
-      load_vec<T, v_per_thread>(vt, values);
+      load_vec<T, v_per_thread>(
+          vt, has_rows ? values + size_t(tok[0]) * v_seq_stride : values);
       for (int j = 0; j < v_per_thread; j++) {
         o[j] = o[j] * factor + exp_score * static_cast<U>(vt[j]);
       }
     }
 
     // Move the pointers to the next kv
-    keys += int(k_seq_stride);
-    values += int(v_seq_stride);
+    if (has_rows) {
+      tok += 1;
+    } else {
+      keys += int(k_seq_stride);
+      values += int(v_seq_stride);
+    }
     if (bool_mask) {
       bmask += mask_kv_seq_stride;
     }

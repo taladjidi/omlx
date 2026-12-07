@@ -386,7 +386,7 @@ def test_dense_masked_verify_rejects_unaligned_fused_projections():
     assert valid._fused_projections_ready(x, mx.zeros((2, 4), dtype=mx.int32)) is False
 
 
-@pytest.mark.parametrize("width", [2, 3, 4])
+@pytest.mark.parametrize("width", [2, 3, 4, 5, 8])
 def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width):
     attn, cache = shared_prefill(32770)
     reference = _copy_cache(cache)
@@ -400,3 +400,46 @@ def test_gathered_verify_keeps_causal_rows_after_rollback(shared_prefill, width)
             assert _bit_equal(actual, wanted)
         cache.trim(width - 1)
         reference.trim(width - 1)
+
+
+@pytest.mark.parametrize("width", [2, 4, 5, 8])
+def test_gathered_verify_rows_take_one_native_attention(
+    shared_prefill, monkeypatch, width
+):
+    """The window takes the rows path (no skip: a missing kernel fails) and
+    every row stays bit-equal to its serial decode step."""
+    results = []
+    rows_path = language.gathered_qsa_decode_rows
+
+    def spy(*args, **kwargs):
+        out = rows_path(*args, **kwargs)
+        results.append(out)
+        return out
+
+    monkeypatch.setattr(language, "gathered_qsa_decode_rows", spy)
+    attn, cache = shared_prefill(32770)
+    reference = _copy_cache(cache)
+    mx.random.seed(208 + width)
+    x = mx.random.normal((1, width, _CONFIG.hidden_size)).astype(mx.bfloat16)
+    verified = _verify(attn, cache, x, text_positions=True)
+    expected = _serial(attn, reference, x, text_positions=True)
+    assert results and all(out is not None for out in results)
+    assert _bit_equal(verified, expected)
+    for actual, wanted in zip(_state(cache), _state(reference)):
+        assert _bit_equal(actual, wanted)
+
+
+@pytest.mark.parametrize("width", [5, 8])
+def test_gathered_verify_per_row_fallback_beyond_four_rows(
+    shared_prefill, monkeypatch, width
+):
+    """Without the rows path, windows past four rows keep one decode per row
+    over the chunked grouped scores, bit-equal to serial decode."""
+    monkeypatch.setattr(language, "gathered_qsa_decode_rows", lambda *a, **k: None)
+    attn, cache = shared_prefill(32770)
+    reference = _copy_cache(cache)
+    mx.random.seed(308 + width)
+    x = mx.random.normal((1, width, _CONFIG.hidden_size)).astype(mx.bfloat16)
+    verified = _verify(attn, cache, x, text_positions=True)
+    expected = _serial(attn, reference, x, text_positions=True)
+    assert _bit_equal(verified, expected)

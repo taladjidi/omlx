@@ -55,3 +55,48 @@ def test_wrapper_falls_back_for_long_query():
     ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125)
     mx.eval(out, ref)
     assert mx.allclose(out, ref, atol=1e-5, rtol=1e-5).item()
+
+
+@pytest.mark.parametrize("H,Hkv,D", [(24, 2, 256), (16, 1, 128)])
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_rows_equal_one_decode_per_row(H, Hkv, D, rows):
+    """Each row of sdpa_decode_rows is bit-equal to sdpa_decode on its keys.
+
+    No skip: a build without the rows kernel must fail here.
+    """
+    assert fast.NATIVE_AVAILABLE, fast.import_error()
+    assert hasattr(fast._ext, "sdpa_decode_rows")
+    mx.random.seed(1)
+    width = 2048 + 3
+    keys = 9000
+    q = mx.random.normal((rows, H, 1, D)).astype(mx.bfloat16)
+    k = mx.random.normal((1, Hkv, keys, D)).astype(mx.bfloat16)
+    v = mx.random.normal((1, Hkv, keys, D)).astype(mx.bfloat16)
+    tokens = mx.random.randint(0, keys, (rows, width)).astype(mx.int32)
+    lengths = [2048 + (r + 1) % 4 for r in range(rows)]
+    assert fast._ext.sdpa_decode_rows_supported(q, k, v, tokens, lengths)
+    out = fast._ext.sdpa_decode_rows(q, k, v, tokens, D**-0.5, lengths)
+    ref = mx.concatenate(
+        [
+            fast._ext.sdpa_decode(
+                q[r : r + 1],
+                mx.take(k, tokens[r, :n], axis=2),
+                mx.take(v, tokens[r, :n], axis=2),
+                D**-0.5,
+                False,
+            )
+            for r, n in enumerate(lengths)
+        ]
+    )
+    mx.eval(out, ref)
+    assert mx.array_equal(out.view(mx.uint16), ref.view(mx.uint16)).item()
+
+
+def test_rows_reject_lengths_past_the_tokens():
+    assert fast.NATIVE_AVAILABLE, fast.import_error()
+    q = mx.zeros((2, 8, 1, 128), dtype=mx.bfloat16)
+    k = mx.zeros((1, 1, 4096, 128), dtype=mx.bfloat16)
+    tokens = mx.zeros((2, 2048), dtype=mx.int32)
+    assert fast._ext.sdpa_decode_rows_supported(q, k, k, tokens, [2048, 2047])
+    assert not fast._ext.sdpa_decode_rows_supported(q, k, k, tokens, [2048, 2049])
+    assert not fast._ext.sdpa_decode_rows_supported(q, k, k, tokens, [2048])

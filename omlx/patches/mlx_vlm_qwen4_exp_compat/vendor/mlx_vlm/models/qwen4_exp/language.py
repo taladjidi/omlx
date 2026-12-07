@@ -53,7 +53,6 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
-    _portable_indexer_head_scores,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
@@ -61,6 +60,8 @@ from .qsa_fast import (
     decode_block_selection_mask,
     decode_block_selection_masks_rows,
     decode_block_selection_scores_masks,
+    gathered_qsa_decode_rows,
+    grouped_indexer_head_scores,
     masked_decode_sdpa,
     masked_decode_sdpa_rows,
     pool_completed_index_keys,
@@ -2286,7 +2287,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
         ratio = self.indexer.compress_ratio
         grouped_scores = None
-        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
+        if length >= 2 and (past_len + 1) // ratio > self.indexer.block_topk:
             cache.update_indexer(raw_index_keys, text_position_ids)
             bank = cache.pooled_indexer_keys(
                 ratio,
@@ -2294,9 +2295,25 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 self.indexer._apply_rope,
                 cache_tag=self.indexer,
             )
-            grouped_scores = _portable_indexer_head_scores(
+            grouped_scores = grouped_indexer_head_scores(
                 index_queries, bank, self.indexer.head_dim
             )
+            # Every row is past the crossover: one launch per stage for the
+            # whole window, each row bit-equal to its own decode below.
+            output = gathered_qsa_decode_rows(
+                queries,
+                keys,
+                values,
+                grouped_scores,
+                past_len=past_len,
+                head_dim=self.head_dim,
+                indexer_head_dim=self.indexer.head_dim,
+                compress_ratio=ratio,
+                token_budget=self.indexer.token_budget,
+            )
+            if output is not None:
+                output = output.reshape(batch, length, -1)
+                return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
 
         outputs = []
         for row in range(length):
