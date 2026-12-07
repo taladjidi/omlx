@@ -184,6 +184,27 @@ def test_segment_chat_takes_ids_from_a_compat_tokenizer():
     assert prompt.token_ids == (0, 2, 4, 1, 0, 3)
 
 
+class _SegmentIdsTokenizer(_SegmentTokenizer):
+    def __init__(self):
+        self.encoded = []
+
+    def tokenize_segment(self, text, allow_special=False):
+        self.encoded.append((text, allow_special))
+        return [len(text), int(allow_special)]
+
+
+def test_segment_chat_encodes_each_segment_once():
+    tokenizer = _SegmentIdsTokenizer()
+    install_segment_chat(SimpleNamespace(tokenizer=tokenizer))
+
+    first = tokenizer.tokenize_segment("system prompt", allow_special=False)
+    again = tokenizer.tokenize_segment("system prompt", allow_special=False)
+    control = tokenizer.tokenize_segment("system prompt", allow_special=True)
+
+    assert (first, again, control) == ([13, 0], [13, 0], [13, 1])
+    assert tokenizer.encoded == [("system prompt", False), ("system prompt", True)]
+
+
 def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():
     valid = ("off", "low", "high", "xhigh")
 
