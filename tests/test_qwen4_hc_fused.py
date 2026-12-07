@@ -30,6 +30,10 @@ def _vendored_qwen4():
 
 HC, HIDDEN, LOWRANK = 4, 2560, 320
 WIDTH = HC * HIDDEN
+# HC calls of one decode step of the Qwen4-35B-A3B checkpoint (native/fuse/REPORT.md).
+CHAIN_CALLS = 81
+# Evaluations of the whole chain per row count; a stale ticket shows from the second on.
+CHAIN_REPEATS = 3
 
 
 def _module(
@@ -512,8 +516,8 @@ def test_compatible_fails_closed():
         (False, "_N_SOURCE", True),
         (False, "_D_SOURCE", False),
         (False, "_U_SOURCE", True),
-        (True, "_NDN_SOURCE", False),
-        (True, "_U2_SOURCE", True),
+        (True, "_DECODE_SOURCE", False),
+        (True, "_DECODE_SOURCE", True),
     ],
 )
 def test_lazy_compilation_failure_returns_canonical_output(
@@ -845,7 +849,7 @@ def test_transient_failure_preserves_other_models_and_recovers(monkeypatch, path
     inputs = mx.ones((1, 32 if path == "prefill" else 4, HC * 64), dtype=mx.bfloat16)
     expected = failed._forward(inputs)
     mx.eval(expected)
-    hook = "_tail" if path == "prefill" else "_kernel_norm_down"
+    hook = "_tail" if path == "prefill" else "_kernel_decode"
     with monkeypatch.context() as fault:
         fault.setattr(
             hc_fused, hook, Mock(side_effect=RuntimeError("transient failure"))
@@ -1289,15 +1293,15 @@ def test_dense_nax_prefill_probe_falls_back_on_mismatch(monkeypatch):
     assert hc_fused._NAX_BROKEN
 
 def _decode_both_ways(hc_fused, monkeypatch, module, hyper, write):
-    """fused_forward outputs from the three-launch and the two-launch decode kernels.
+    """fused_forward outputs from the three-launch and the one-launch decode kernels.
 
-    The two-launch kernels run at every decode row count here, including the rows
+    The one-launch kernel runs at every decode row count here, including the rows
     that normally keep the three-launch kernels for speed.
     """
     monkeypatch.setattr(hc_fused, "_V2_MAX_ROWS", hc_fused.MAX_ROWS)
     outputs = []
-    for two_launch in (False, True):
-        monkeypatch.setattr(hc_fused, "_DECODE_V2", two_launch)
+    for one_launch in (False, True):
+        monkeypatch.setattr(hc_fused, "_DECODE_V2", one_launch)
         out = hc_fused.fused_forward(module, hyper, write)
         assert out is not None
         outputs.append(out if isinstance(out, tuple) else (out,))
@@ -1306,14 +1310,14 @@ def _decode_both_ways(hc_fused, monkeypatch, module, hyper, write):
 
 
 def _assert_same_bits(outputs):
-    three_launch, two_launch = outputs
-    assert len(two_launch) == len(three_launch)
-    for new, old in zip(two_launch, three_launch):
+    three_launch, one_launch = outputs
+    assert len(one_launch) == len(three_launch)
+    for new, old in zip(one_launch, three_launch):
         assert new.shape == old.shape and new.dtype == old.dtype
         assert mx.array_equal(new.view(mx.uint16), old.view(mx.uint16)).item()
 
 
-def _two_launch_fits(hc_fused, monkeypatch, module, rows):
+def _one_launch_fits(hc_fused, monkeypatch, module, rows):
     monkeypatch.setattr(hc_fused, "_DECODE_V2", True)
     monkeypatch.setattr(hc_fused, "_V2_MAX_ROWS", hc_fused.MAX_ROWS)
     return hc_fused._decode_v2(
@@ -1337,7 +1341,7 @@ def _two_launch_fits(hc_fused, monkeypatch, module, rows):
         (8, True, "s"),
     ],
 )
-def test_two_launch_decode_keeps_three_launch_bits(
+def test_one_launch_decode_keeps_three_launch_bits(
     bits, use_combine, gpu_class, monkeypatch
 ):
     from mlx_vlm.models.qwen4_exp import hc_fused
@@ -1346,7 +1350,7 @@ def test_two_launch_decode_keeps_three_launch_bits(
     mx.random.seed(4017 + bits)
     module = _module(bits, use_combine)
     for rows in (1, 2, 3, 5, 16):
-        assert _two_launch_fits(hc_fused, monkeypatch, module, rows)
+        assert _one_launch_fits(hc_fused, monkeypatch, module, rows)
         hyper = (mx.random.normal((1, rows, WIDTH)) * 2).astype(mx.bfloat16)
         branch = mx.random.normal((1, rows, HIDDEN)).astype(mx.bfloat16)
         gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(mx.bfloat16)
@@ -1368,7 +1372,7 @@ def test_two_launch_decode_keeps_three_launch_bits(
         (1344, 6, "s"),
     ],
 )
-def test_two_launch_decode_keeps_bits_with_partial_blocks(
+def test_one_launch_decode_keeps_bits_with_partial_blocks(
     hidden, bits, gpu_class, monkeypatch
 ):
     from mlx_vlm.models.qwen4_exp import hc_fused
@@ -1377,7 +1381,7 @@ def test_two_launch_decode_keeps_bits_with_partial_blocks(
     mx.random.seed(4018 + hidden + bits)
     module = _module(bits, True, hidden=hidden)
     for rows in (1, 3, 16):
-        assert _two_launch_fits(hc_fused, monkeypatch, module, rows)
+        assert _one_launch_fits(hc_fused, monkeypatch, module, rows)
         hyper = (mx.random.normal((1, rows, HC * hidden)) * 2).astype(mx.bfloat16)
         branch = mx.random.normal((1, rows, hidden)).astype(mx.bfloat16)
         gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(mx.bfloat16)
@@ -1385,22 +1389,61 @@ def test_two_launch_decode_keeps_bits_with_partial_blocks(
             _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, module, hyper, write))
 
 
-# Norm/down threadgroup (g, ks) stores strip g of stream ks, so a stream needs no
+# Down task (g, ks) stores strip g of stream ks, so a stream needs no
 # more 256-element strips than there are row groups: with two down rows per
 # simdgroup (rows >= 3) that is 320 / 16 + 1 = 21, so 5376 is the widest hidden
 # size and 5440 must keep the three-launch kernels.
 @pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
-def test_two_launch_decode_strip_boundary(monkeypatch):
+def test_one_launch_decode_strip_boundary(monkeypatch):
     from mlx_vlm.models.qwen4_exp import hc_fused
 
     mx.random.seed(4019)
     widest = _module(6, True, hidden=5376)
-    assert _two_launch_fits(hc_fused, monkeypatch, widest, 3)
+    assert _one_launch_fits(hc_fused, monkeypatch, widest, 3)
     hyper = (mx.random.normal((1, 3, HC * 5376)) * 2).astype(mx.bfloat16)
     _assert_same_bits(_decode_both_ways(hc_fused, monkeypatch, widest, hyper, None))
     too_wide = _module(6, True, hidden=5440)
-    assert not _two_launch_fits(hc_fused, monkeypatch, too_wide, 3)
-    assert _two_launch_fits(hc_fused, monkeypatch, too_wide, 1)
+    assert not _one_launch_fits(hc_fused, monkeypatch, too_wide, 3)
+    assert _one_launch_fits(hc_fused, monkeypatch, too_wide, 1)
+
+
+def _decode_chain(hc_fused, module, hyper, write, calls):
+    """Lazy chain of fused_forward calls, each fed the previous written stream."""
+    stream = hyper
+    outputs = []
+    for _ in range(calls):
+        out = hc_fused.fused_forward(module, stream, write)
+        assert out is not None
+        out = out if isinstance(out, tuple) else (out,)
+        # The written stream is the second element: (mixed, written[, injection]).
+        stream = out[1].reshape(hyper.shape) if write is not None else stream
+        outputs.extend(out)
+    return outputs
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", (1, 3, 6, 16))
+def test_one_launch_decode_chain_keeps_three_launch_bits(rows, monkeypatch):
+    from mlx_vlm.models.qwen4_exp import hc_fused
+
+    mx.random.seed(4020 + rows)
+    module = _module(8, True)
+    assert _one_launch_fits(hc_fused, monkeypatch, module, rows)
+    hyper = (mx.random.normal((1, rows, WIDTH)) * 2).astype(mx.bfloat16)
+    branch = mx.random.normal((1, rows, HIDDEN)).astype(mx.bfloat16)
+    gate = (2 * mx.sigmoid(mx.random.normal((1, rows, HC)))).astype(mx.bfloat16)
+    write = (branch, gate)
+    monkeypatch.setattr(hc_fused, "_V2_MAX_ROWS", hc_fused.MAX_ROWS)
+    for _ in range(CHAIN_REPEATS):
+        monkeypatch.setattr(hc_fused, "_DECODE_V2", False)
+        old = _decode_chain(hc_fused, module, hyper, write, CHAIN_CALLS)
+        monkeypatch.setattr(hc_fused, "_DECODE_V2", True)
+        new = _decode_chain(hc_fused, module, hyper, write, CHAIN_CALLS)
+        mx.eval(old, new)
+        assert len(new) == len(old)
+        for got, want in zip(new, old):
+            assert got.shape == want.shape and got.dtype == want.dtype
+            assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
 
 
 def _probe(source: str, epilogue: str, replacement: str) -> str:
@@ -1422,17 +1465,17 @@ _U_EPILOGUE = """    float gate = 1.0f / (1.0f + metal::exp(-acc));
     v += simd_shuffle_down(v, 2);
     if (s == 0) mixed[(size_t)r * H + h] = T(v / float(HC));
 """
-_U2_EPILOGUE = """    float gate = 1.0f / (1.0f + metal::exp(-acc));
+_UP_EPILOGUE = """    float gate = 1.0f / (1.0f + metal::exp(-acc));
     float v = gate * xnv;
     v += simd_shuffle_down(v, 1);
     v += simd_shuffle_down(v, 2);
     if (s == 0) mixed[(size_t)r * H + h] = T(v / float(HC));
     if (inj_thread) inj[(size_t)r * HC + int(t)] = injv;
 """
-_U2_ACT_COMBINE = """        v = v / float(HC);
+_UP_ACT_COMBINE = """        v = v / float(HC);
         acts[i] = T(v / (1.0f + metal::exp(-v)));
 """
-_U2_INJ_COMBINE = """        v = v / float(HC);
+_UP_INJ_COMBINE = """        v = v / float(HC);
         injv = T(2.0f / (1.0f + metal::exp(-v)));
 """
 _N_INV = "    const float inv = metal::rsqrt(tot / float(H) + eps[0]);\n"
@@ -1444,7 +1487,7 @@ _NDN_INV = "    const float inv = metal::rsqrt(tot / float(H) + e);\n"
     "bits,rows,group_size,gpu_class",
     [(4, 1, 32, "d"), (5, 3, 64, "d"), (6, 16, 64, "s"), (8, 3, 32, "s")],
 )
-def test_two_launch_decode_keeps_three_launch_fp32_sums(
+def test_one_launch_decode_keeps_three_launch_fp32_sums(
     bits, rows, group_size, gpu_class, monkeypatch
 ):
     """The BF16 outputs absorb most one-ulp FP32 changes (reversing the up sum order
@@ -1462,40 +1505,84 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
     flat = (mx.random.normal((rows, WIDTH)) * 2).astype(mx.bfloat16)
     norm_inputs = [flat, module.hc_norm.weight, hc_fused._eps_array(module)]
 
-    _, normed, parts = hc_fused._kernel_norm_down(
-        module, flat, None, rows, HC, HIDDEN, LOWRANK, mx.bfloat16, down, inject
-    )
     rps = hc_fused._down_rps(rows)
-    new_tots = mx.fast.metal_kernel(
-        name="test_hc_norm_down_sums",
-        input_names=["x", "w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"],
-        output_names=["xn", "parts", "tots"],
-        header=hc_fused._V2_HEADER,
-        source=_probe(
-            hc_fused._NDN_SOURCE,
-            _NDN_INV,
-            _NDN_INV + "    if (t == 0 && g == 0) tots[(size_t)row * HC + s] = tot;\n",
+    chunks = hc_fused._up_chunks(bits, LOWRANK)
+    tasks = rows * (
+        HC * hc_fused._down_row_groups(LOWRANK, True, rps) + WIDTH // hc_fused._UP_OUTPUTS
+    )
+    store_acc = "    mixed[(size_t)r * K + n] = acc;\n"
+    probe = _probe(
+        _probe(
+            _probe(
+                _probe(
+                    hc_fused._DECODE_SOURCE,
+                    _NDN_INV,
+                    _NDN_INV + "    if (t == 0 && g == 0) tots[(size_t)row * HC + s] = tot;\n",
+                ),
+                _UP_EPILOGUE,
+                store_acc,
+            ),
+            _UP_ACT_COMBINE,
+            "        if (uy == 0) sums[(size_t)r * PR + i] = v;\n" + _UP_ACT_COMBINE,
         ),
+        _UP_INJ_COMBINE,
+        "        sums[(size_t)r * PR + i] = v;\n" + _UP_INJ_COMBINE,
+    )
+    normed, _, new_accs, _, new_sums, new_tots = mx.fast.metal_kernel(
+        name="test_hc_decode_sums",
+        input_names=[
+            "x", "w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s",
+            "inject_b", "up_w", "up_s", "up_b", "ctr",
+        ],
+        output_names=["xn", "parts", "mixed", "inj", "sums", "tots"],
+        header=hc_fused._V2_HEADER,
+        source=probe,
     )(
-        inputs=[*norm_inputs, down.weight, down.scales, down.biases, inject.weight, inject.scales, inject.biases],
+        inputs=[
+            *norm_inputs,
+            down.weight,
+            down.scales,
+            down.biases,
+            inject.weight,
+            inject.scales,
+            inject.biases,
+            up.weight,
+            up.scales,
+            up.biases,
+            mx.zeros((hc_fused._TICKET_WORDS,), dtype=mx.uint32),
+        ],
         template=[
             ("T", mx.bfloat16),
             ("BITS_D", bits),
             ("BITS_I", bits),
+            ("BITS_U", bits),
             ("GS_D", group_size),
             ("GS_I", group_size),
+            ("GS_U", group_size),
             ("K", WIDTH),
             ("H", HIDDEN),
             ("R", LOWRANK),
             ("HC", HC),
             ("INJ", 1),
             ("RPS", rps),
+            ("NO", hc_fused._UP_OUTPUTS),
+            ("TGS", chunks * (hc_fused._DECODE_THREADS // chunks)),
+            ("ROWS", rows),
         ],
-        grid=(256, HC * hc_fused._down_row_groups(LOWRANK, True, rps), rows),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(rows, WIDTH), (rows, HC, LOWRANK + HC), (rows, HC)],
-        output_dtypes=[mx.bfloat16, mx.float32, mx.float32],
-    )[2]
+        grid=(hc_fused._DECODE_THREADS * tasks, 1, 1),
+        threadgroup=(hc_fused._DECODE_THREADS, 1, 1),
+        output_shapes=[
+            (rows, WIDTH),
+            (rows, HC, LOWRANK + HC),
+            (rows, WIDTH),
+            (rows, HC),
+            (rows, LOWRANK + HC),
+            (rows, HC),
+        ],
+        output_dtypes=[
+            mx.bfloat16, mx.float32, mx.float32, mx.bfloat16, mx.float32, mx.float32
+        ],
+    )
     old_normed, old_tots = mx.fast.metal_kernel(
         name="test_hc_norm_sums",
         input_names=["x", "w", "eps"],
@@ -1584,7 +1671,6 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
         ("HC", HC),
         ("H", HIDDEN),
     ]
-    store_acc = "    mixed[(size_t)r * K + n] = acc;\n"
     old_accs = mx.fast.metal_kernel(
         name="test_hc_up_sums",
         input_names=["xn", "act", "up_w", "up_s", "up_b"],
@@ -1599,34 +1685,6 @@ def test_two_launch_decode_keeps_three_launch_fp32_sums(
         output_shapes=[(rows, WIDTH)],
         output_dtypes=[mx.float32],
     )[0]
-    chunks = hc_fused._up_chunks(bits, LOWRANK)
-    threads = chunks * (hc_fused._V2_UP_THREADS // chunks)
-    outputs = hc_fused._up_outputs(rows)
-    up2_probe = _probe(
-        _probe(
-            _probe(hc_fused._U2_SOURCE, _U2_EPILOGUE, store_acc),
-            _U2_ACT_COMBINE,
-            "        if (threadgroup_position_in_grid.y == 0) sums[(size_t)r * PR + i] = v;\n"
-            + _U2_ACT_COMBINE,
-        ),
-        _U2_INJ_COMBINE,
-        "        sums[(size_t)r * PR + i] = v;\n" + _U2_INJ_COMBINE,
-    )
-    new_accs, _, new_sums = mx.fast.metal_kernel(
-        name="test_hc_up2_sums",
-        input_names=["xn", "parts", "up_w", "up_s", "up_b"],
-        output_names=["mixed", "inj", "sums"],
-        header=hc_fused._V2_HEADER,
-        source=up2_probe,
-    )(
-        inputs=[normed, parts, up.weight, up.scales, up.biases],
-        template=[*up_template, ("INJ", 1), ("NO", outputs), ("TGS", threads)],
-        grid=(threads, WIDTH // outputs, rows),
-        threadgroup=(threads, 1, 1),
-        output_shapes=[(rows, WIDTH), (rows, HC), (rows, LOWRANK + HC)],
-        output_dtypes=[mx.float32, mx.bfloat16, mx.float32],
-    )
-
     mx.eval(new_sums, down_sums, inject_sums, old_accs, new_accs)
     for new, old in (
         (new_sums[:, :LOWRANK], down_sums),
