@@ -1470,8 +1470,8 @@ _TURBOQUANT_KV_CACHE_TYPES = frozenset(
 )
 
 
-# The one snapshot source allowed off the block grid.
-_TAIL_SNAPSHOT_SOURCE = "prefill_tail"
+# The snapshot sources allowed off the block grid.
+_TAIL_SNAPSHOT_SOURCES = ("prefill_tail", "completion")
 
 
 def _is_turboquant_kv_cache(cache_obj: Any) -> bool:
@@ -9568,7 +9568,7 @@ class Scheduler:
         if (
             block_size <= 0
             or token_count <= 0
-            or (token_count % block_size != 0 and source != _TAIL_SNAPSHOT_SOURCE)
+            or (token_count % block_size != 0 and source not in _TAIL_SNAPSHOT_SOURCES)
         ):
             self._boundary_snapshot_diagnostics.record(
                 "capture_skipped",
@@ -10525,11 +10525,12 @@ class Scheduler:
             return None
 
     def _capture_finished_boundary_snapshot(
-        self, request: Request, cache: list[Any]
+        self, request: Request, cache: list[Any], finish_token: int
     ) -> None:
         """Preserve a verified terminal boundary after the generator drops its UID.
 
-        Only an aligned end qualifies; a prefill tail below it does not block it.
+        The end qualifies on or off the block grid; a prefill tail below it
+        does not block it.
         """
         if getattr(request, "skip_cache_store", False):
             return
@@ -10542,14 +10543,9 @@ class Scheduler:
         if (
             block_size <= 0
             or token_count <= 0
-            or token_count % block_size
             or not self._detect_boundary_snapshot_need()
         ):
             return
-        existing = self._boundary_cache_snapshots.get(request.request_id)
-        if existing and max(existing) >= token_count:
-            return
-
         # Composite caches use their leading token-position leaf; later
         # members may count pooled windows instead. Unknown positions cannot
         # establish that recurrent state matches the emitted token sequence.
@@ -10558,8 +10554,21 @@ class Scheduler:
             for layer in cache
             if (offset := _first_leaf_cache_offset(layer)) is not None
         ]
-        if not offsets or any(offset != token_count for offset in offsets):
+        if not offsets or any(offset != offsets[0] for offset in offsets):
             return
+        # Speculative decode can feed the stop token, which is not recorded.
+        stop_fed = offsets[0] == token_count + 1 == request.num_tokens + 1
+        if offsets[0] != token_count + stop_fed:
+            return
+        token_count += stop_fed
+        snapshots = self._boundary_cache_snapshots.get(request.request_id, ())
+        latest = max(snapshots, default=0)
+        # Each stored block end below the terminal needs its own snapshot.
+        last_block_end = (token_count - 1) // block_size * block_size
+        if latest >= token_count or last_block_end > latest:
+            return
+        if stop_fed:
+            request.cache_stop_token = finish_token
         self._on_prefill_boundary_snapshot(
             request.request_id,
             cache,
@@ -15129,9 +15138,7 @@ class Scheduler:
                             if extracted_cache:
                                 request._extracted_cache = extracted_cache
                                 request._model_cache_config = model_cache_config
-                                self._capture_finished_boundary_snapshot(
-                                    request, raw_cache
-                                )
+                                request.finish_capture = (raw_cache, response.token)
                                 logger.debug(
                                     f"Extracted {len(extracted_cache)} layer states "
                                     f"for request {request_id}"
@@ -15249,6 +15256,11 @@ class Scheduler:
             store_future = None
             if request is not None and request.prompt_token_ids:
                 if self.block_aware_cache is not None:
+                    if request.finish_capture is not None:
+                        self._capture_finished_boundary_snapshot(
+                            request, *request.finish_capture
+                        )
+                        request.finish_capture = None
                     # Internal probes (context benchmark) opt out of the
                     # completion-time store entirely — no boundary snapshot
                     # prep, no host memcpy, no SSD write. They still take
@@ -15286,6 +15298,8 @@ class Scheduler:
                             full_token_sequence = list(request.prompt_token_ids) + list(
                                 request.output_token_ids[folded:]
                             )
+                            if request.cache_stop_token is not None:
+                                full_token_sequence.append(request.cache_stop_token)
 
                             if prompt_boundary_store is not None:
                                 (
