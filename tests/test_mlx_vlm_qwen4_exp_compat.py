@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib
 import json
 import struct
@@ -228,6 +229,16 @@ def test_segment_ids_cache_is_bounded_and_returns_fresh_lists():
     cache("c" * 11)
     cache("c" * 11)
     assert tokenizer.encoded == [("c" * 11, False)] * 2
+
+
+def test_segment_ids_cache_survives_a_tokenizer_deepcopy():
+    tokenizer = _SegmentIdsTokenizer()
+    install_segment_chat(SimpleNamespace(tokenizer=tokenizer))
+
+    clone = copy.deepcopy(tokenizer)
+
+    assert clone.tokenize_segment is tokenizer.tokenize_segment
+    assert clone.tokenize_segment("system prompt") == [13, 0]
 
 
 def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():
