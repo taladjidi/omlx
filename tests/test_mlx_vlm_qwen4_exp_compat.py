@@ -32,7 +32,10 @@ from omlx.exceptions import InvalidRequestError
 from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
 from omlx.patches import qwen35_yarn
 from omlx.patches.ernie5_5.processing import TokenizedPrompt
-from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
+from omlx.patches.mlx_vlm_qwen4_exp_compat.chat import (
+    SegmentIdsCache,
+    install_segment_chat,
+)
 from omlx.patches.mlx_vlm_qwen4_exp_compat.residency import (
     qwen4_exp_residency_estimate,
 )
@@ -203,6 +206,28 @@ def test_segment_chat_encodes_each_segment_once():
 
     assert (first, again, control) == ([13, 0], [13, 0], [13, 1])
     assert tokenizer.encoded == [("system prompt", False), ("system prompt", True)]
+
+
+def test_segment_ids_cache_is_bounded_and_returns_fresh_lists():
+    tokenizer = _SegmentIdsTokenizer()
+    cache = SegmentIdsCache(tokenizer.tokenize_segment, max_chars=10)
+
+    first = cache("aaaaaa")
+    first.append(99)
+    assert cache("aaaaaa") == [6, 0]
+
+    cache("bbbbbb")
+    tokenizer.encoded.clear()
+    hits = cache.hits
+    cache("bbbbbb")
+    assert (tokenizer.encoded, cache.hits) == ([], hits + 1)
+    cache("aaaaaa")
+    assert tokenizer.encoded == [("aaaaaa", False)]
+
+    tokenizer.encoded.clear()
+    cache("c" * 11)
+    cache("c" * 11)
+    assert tokenizer.encoded == [("c" * 11, False)] * 2
 
 
 def test_qwen4_moe_thinking_mode_resolves_aliases_and_conflicts():

@@ -114,4 +114,4 @@ def test_prepared_ids_equal_media_path_ids(engine, chat_template_kwargs):
         finally:
             tokenizer.tokenize_segment = cached
         assert list(prepared) == list(media_path), path.name
-    assert engine._processor.tokenizer.tokenize_segment.cache_info().hits
+    assert engine._processor.tokenizer.tokenize_segment.hits
