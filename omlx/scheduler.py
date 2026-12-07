@@ -3334,6 +3334,7 @@ class Scheduler:
                     extra_key_ranges=extra_key_ranges,
                     hot_cache_write_back=hot_cache_write_back,
                     _store_tail_terminal=store_tail_terminal,
+                    keep_resident=True,
                 )
                 if system_store is not None:
                     # Before the release below, so the shared blocks stay pinned.
@@ -14025,6 +14026,15 @@ class Scheduler:
                 # Put back and try again later
                 self.waiting.appendleft(request)
                 break
+
+            if (
+                self.block_aware_cache is not None
+                and self._prefill_memory_guard
+                and self._memory_limit_bytes > 0
+                and self._current_usage_bytes() >= self._memory_limit_bytes
+            ):
+                # Past the soft limit only this request's own resident chain stays.
+                self.block_aware_cache.drop_resident_prefixes(request.prompt_token_ids)
 
             # Prefix cache reconstruction must run on the per-engine stream.
             # The reconstruct chain (mx.concatenate in prefix_cache /

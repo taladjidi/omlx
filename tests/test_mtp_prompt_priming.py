@@ -156,6 +156,8 @@ def test_block_prefix_cache_mtp_sidecar_uses_live_chain_hash_and_evicts(boundary
     cache._prefix_index = {}
     cache._mtp_prefix_snapshots = OrderedDict()
     cache._mtp_prefix_snapshot_lock = threading.RLock()
+    cache._resident_prefixes = OrderedDict()
+    cache._resident_prefix_lock = threading.Lock()
 
     tokens = list(range(boundary + 2))
     snapshot = object()
@@ -209,6 +211,8 @@ def test_block_prefix_cache_mtp_sidecar_lru_four_and_clear_lifecycle():
     cache._prefix_index = {}
     cache._mtp_prefix_snapshots = OrderedDict()
     cache._mtp_prefix_snapshot_lock = threading.RLock()
+    cache._resident_prefixes = OrderedDict()
+    cache._resident_prefix_lock = threading.Lock()
 
     entries = []
     for branch in range(6):
