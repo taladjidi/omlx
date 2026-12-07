@@ -19,12 +19,14 @@ import numpy as np
 import pytest
 
 from omlx.utils.sampling import (
+    PresencePenalty,
     apply_min_p,
     apply_top_k,
     apply_top_p,
     apply_xtc,
     categorical_sampling,
     fused_topk_logprobs,
+    make_penalty_processors,
     make_sampler,
     make_shared_sampler,
     select_logprobs,
@@ -509,3 +511,70 @@ def test_nucleus_wider_than_candidates_is_redone_densely():
     host = _settled_verify(flagged, sampler, lp, drafts, qs)
     mx.random.seed(2)
     assert host == _stochastic_verify_tokens(sampler, lp, drafts, qs).tolist()
+
+
+def test_presence_penalty_matches_mlx_lm_and_scores_candidates():
+    from mlx_lm.sample_utils import make_presence_penalty
+
+    mx.random.seed(3)
+    logits = mx.random.normal((1, 1000)).astype(mx.bfloat16)
+    tokens = mx.array([5, 9, 5, 700] + list(range(100, 119)) + [100], dtype=mx.int32)
+    ours = PresencePenalty(0.7, 20)(tokens, logits + 0)
+    ref = make_presence_penalty(0.7, 20)(tokens, logits + 0)
+    assert mx.array_equal(ours, ref).item()
+    empty = mx.array([], dtype=mx.int32)
+    assert mx.array_equal(PresencePenalty(0.7, 20)(empty, logits + 0), logits).item()
+
+    # 5, 9 and 700 fall outside the 20-token window; 100 is in it twice.
+    ids = mx.array([[5, 9, 700, 100, 118, 119, 3]], dtype=mx.uint32)
+    exact = mx.random.normal((1, 1000)).astype(mx.float32)
+    dense = PresencePenalty(0.7, 20)(tokens, exact + 0)
+    picked = mx.take_along_axis(exact, ids.astype(mx.int32), axis=-1)
+    got = PresencePenalty(0.7, 20).on_candidates(tokens, ids, picked)
+    want = mx.take_along_axis(dense, ids.astype(mx.int32), axis=-1)
+    assert mx.array_equal(got, want).item()
+    assert mx.array_equal(
+        PresencePenalty(0.7, 20).on_candidates(empty, ids, picked), picked
+    ).item()
+
+
+@pytest.mark.parametrize(
+    "repetition, repetition_context, presence, frequency",
+    [
+        (1.0, None, 0.0, 0.0),
+        (1.1, None, 1.0, 0.0),
+        (1.2, 7, 0.5, 0.3),
+        (0.0, None, 0.0, 0.2),
+    ],
+)
+def test_penalty_processors_match_mlx_lm_factory(
+    repetition, repetition_context, presence, frequency
+):
+    """Same processors, order and output as the scheduler's former
+    ``make_logits_processors`` call."""
+    from mlx_lm.sample_utils import make_logits_processors
+
+    ref = make_logits_processors(
+        repetition_penalty=repetition if repetition != 1.0 else None,
+        presence_penalty=presence if presence != 0.0 else None,
+        frequency_penalty=frequency if frequency != 0.0 else None,
+        **(
+            {"repetition_context_size": repetition_context}
+            if repetition_context is not None
+            else {}
+        ),
+    )
+    ours = make_penalty_processors(repetition, repetition_context, presence, frequency)
+    assert len(ours) == len(ref)
+    assert [isinstance(p, PresencePenalty) for p in ours].count(True) == (
+        presence != 0.0
+    )
+    mx.random.seed(4)
+    tokens = mx.random.randint(0, 64, (40,)).astype(mx.int32)
+    a = mx.random.normal((1, 64)).astype(mx.bfloat16)
+    b = a + 0
+    for proc in ours:
+        a = proc(tokens, a)
+    for proc in ref:
+        b = proc(tokens, b)
+    assert mx.array_equal(a, b).item()

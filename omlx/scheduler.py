@@ -49,7 +49,6 @@ from mlx_lm.models.cache import (
 from mlx_lm.models.cache import (
     make_prompt_cache,
 )
-from mlx_lm.sample_utils import make_logits_processors
 from mlx_lm.tokenizer_utils import _byte_decoder
 from mlx_vlm.models import cache as _vlm_cache
 
@@ -139,6 +138,7 @@ from .utils.proc_memory import (
 )
 from .utils.sampling import (
     make_no_repeat_ngram_processor,
+    make_penalty_processors,
     seed_request_stream,
     select_logprobs,
 )
@@ -4068,27 +4068,11 @@ class Scheduler:
         )
 
         # Create logits processors for repetition/presence/frequency penalties
-        logits_processors = make_logits_processors(
-            repetition_penalty=(
-                sampling_params.repetition_penalty
-                if sampling_params.repetition_penalty != 1.0
-                else None
-            ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
-                else None
-            ),
-            frequency_penalty=(
-                sampling_params.frequency_penalty
-                if sampling_params.frequency_penalty != 0.0
-                else None
-            ),
-            **(
-                {"repetition_context_size": sampling_params.repetition_context_size}
-                if sampling_params.repetition_context_size is not None
-                else {}
-            ),
+        logits_processors = make_penalty_processors(
+            sampling_params.repetition_penalty,
+            sampling_params.repetition_context_size,
+            sampling_params.presence_penalty,
+            sampling_params.frequency_penalty,
         )
 
         suppress_processor = _make_suppress_logits_processor(
@@ -9036,27 +9020,11 @@ class Scheduler:
             xtc_threshold=sampling_params.xtc_threshold,
             xtc_special_tokens=self._xtc_special_tokens,
         )
-        logits_processors = make_logits_processors(
-            repetition_penalty=(
-                sampling_params.repetition_penalty
-                if sampling_params.repetition_penalty != 1.0
-                else None
-            ),
-            presence_penalty=(
-                sampling_params.presence_penalty
-                if sampling_params.presence_penalty != 0.0
-                else None
-            ),
-            frequency_penalty=(
-                sampling_params.frequency_penalty
-                if sampling_params.frequency_penalty != 0.0
-                else None
-            ),
-            **(
-                {"repetition_context_size": sampling_params.repetition_context_size}
-                if sampling_params.repetition_context_size is not None
-                else {}
-            ),
+        logits_processors = make_penalty_processors(
+            sampling_params.repetition_penalty,
+            sampling_params.repetition_context_size,
+            sampling_params.presence_penalty,
+            sampling_params.frequency_penalty,
         )
         if sampling_params.no_repeat_ngram_size:
             logits_processors.append(

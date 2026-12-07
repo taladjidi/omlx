@@ -27,7 +27,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import numpy as np
 
 from omlx.prefill_progress import get_prefill_tracker
-from omlx.utils.sampling import fused_topk_logprobs
+from omlx.utils.sampling import PresencePenalty, fused_topk_logprobs
 
 from . import cache_rollback as _rollback_mod
 from . import context_copy as _context_copy
@@ -1715,6 +1715,29 @@ def _live_processors(procs, positions: int):
     return live or None
 
 
+def _candidate_penalties(procs) -> list[PresencePenalty] | None:
+    """``procs`` when a candidate-scoring draft head can apply them, else None.
+
+    No processors gives ``[]``. Presence penalties only subtract at known ids,
+    so they apply to a few candidates as they do to the whole vocabulary.
+    """
+    if not procs:
+        return []
+    if all(isinstance(p, PresencePenalty) for p in procs):
+        return list(procs)
+    return None
+
+
+def _draft_history(prev_buf, chain_prefix, draft_toks):
+    """Tokens the processors see before the next draft of a chain."""
+    import mlx.core as mx
+
+    return mx.concatenate(
+        [prev_buf.astype(mx.int32), chain_prefix.astype(mx.int32)]
+        + [t.reshape(1).astype(mx.int32) for t in draft_toks]
+    )
+
+
 class _HostTokens:
     """Token history with host ints past ``base``, where processors read new tokens."""
 
@@ -1963,7 +1986,11 @@ class _CoarseDraftHead:
         out = self.mtp(hidden_states, tokens, self.lang.model.embed_tokens, cache)
         return out if isinstance(out, tuple) else (out, out)
 
-    def _candidate_logits(self, h):
+    def _candidate_logits(self, h, history=None, penalties=()):
+        """Candidate ids ``(1, M)`` and their exact logits, ``penalties`` applied.
+
+        ``history`` is the token context the penalties read; None skips them.
+        """
         import mlx.core as mx
         import mlx.nn as nn
 
@@ -1983,9 +2010,12 @@ class _CoarseDraftHead:
                 group_size=head.group_size,
                 bits=head.bits,
             ).astype(mx.float32)
+        if history is not None:
+            for penalty in penalties:
+                exact = penalty.on_candidates(history, ids, exact)
         return ids, exact
 
-    def candidates(self, h):
+    def candidates(self, h, history=None, penalties=()):
         """Vocab ids ``(1, M)`` and their log-probabilities for hidden ``h``.
 
         The candidates normalize among themselves: the coarse logits are too
@@ -1993,14 +2023,14 @@ class _CoarseDraftHead:
         """
         import mlx.core as mx
 
-        ids, exact = self._candidate_logits(h)
+        ids, exact = self._candidate_logits(h, history, penalties)
         return ids, exact - mx.logsumexp(exact, axis=-1, keepdims=True)
 
-    def greedy_token(self, h):
+    def greedy_token(self, h, history=None, penalties=()):
         """Exact argmax token among the coarse candidates for hidden ``h``."""
         import mlx.core as mx
 
-        ids, exact = self._candidate_logits(h)
+        ids, exact = self._candidate_logits(h, history, penalties)
         best = mx.argmax(exact, axis=-1)
         return mx.take(ids.reshape(-1), best)
 
@@ -3540,8 +3570,9 @@ def _chain_next_drafts(
         begin(state.mtp_cache, depth)
 
     draft_procs = _live_processors(procs, depth)
-    is_greedy_draft = _is_greedy(gen_batch) and draft_procs is None
-    sparse_k = _sparse_top_k(sampler) if draft_procs is None else 0
+    penalties = _candidate_penalties(draft_procs)
+    is_greedy_draft = _is_greedy(gen_batch) and penalties is not None
+    sparse_k = _sparse_top_k(sampler) if penalties is not None else 0
     coarse = (
         _coarse_draft_head(model)
         if (is_greedy_draft or 0 < sparse_k <= 32)
@@ -3580,12 +3611,17 @@ def _chain_next_drafts(
 
     sparse_ids: List[Any] = []
     for j in range(depth):
+        history = (
+            _draft_history(prev_buf, chain_prefix, draft_toks)
+            if draft_procs is not None and prev_buf is not None
+            else None
+        )
         if coarse is not None:
             if is_greedy_draft:
-                tok = coarse.greedy_token(source)
+                tok = coarse.greedy_token(source, history, penalties)
             else:
                 # Emitted drafts then report the target's own log-probabilities.
-                cand_ids, cand_lp = coarse.candidates(source)
+                cand_ids, cand_lp = coarse.candidates(source, history, penalties)
                 tok, ids, accept_lp = _sample_candidates_fused(
                     sampler, cand_lp, sparse_k
                 )
@@ -3593,12 +3629,8 @@ def _chain_next_drafts(
                 sparse_ids.append(mx.take(cand_ids.reshape(-1), ids))
         else:
             logits_2d = logits[:, -1, :]
-            if draft_procs is not None and prev_buf is not None:
-                prev = mx.concatenate(
-                    [prev_buf.astype(mx.int32), chain_prefix.astype(mx.int32)]
-                    + [t.reshape(1).astype(mx.int32) for t in draft_toks]
-                )
-                logits_2d = _apply_processors(draft_procs, prev, logits_2d)
+            if history is not None:
+                logits_2d = _apply_processors(draft_procs, history, logits_2d)
             lp_2d = _logprobs(logits_2d)
             if sparse_k:
                 tok, ids, accept_lp = _sample_draft_sparse(sampler, lp_2d, sparse_k)

@@ -7089,8 +7089,8 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     greedy_calls = []
     real_greedy = bg._CoarseDraftHead.greedy_token
 
-    def spy_greedy(self, source):
-        tok = real_greedy(self, source)
+    def spy_greedy(self, source, *args):
+        tok = real_greedy(self, source, *args)
         greedy_calls.append(tok)
         return tok
 
@@ -7116,6 +7116,86 @@ def test_chain_next_drafts_uses_coarse_head_for_greedy_decode(monkeypatch):
     assert state.draft_accept_lps == []
     assert state.draft_lps == []
     assert state.hist_offset == 2
+
+
+def test_candidate_penalties_admits_presence_penalties_only():
+    from mlx_lm.sample_utils import make_presence_penalty
+
+    from omlx.utils.sampling import PresencePenalty
+
+    pen = PresencePenalty(1.0, 20)
+    assert bg._candidate_penalties(None) == []
+    assert bg._candidate_penalties([pen]) == [pen]
+    assert bg._candidate_penalties([pen, make_presence_penalty(1.0, 20)]) is None
+
+
+def test_chain_next_drafts_coarse_head_applies_presence_penalty():
+    """With presence penalties the coarse head drafts the dense penalized argmax
+    and scores candidates as the dense penalized log-probabilities."""
+    from omlx.utils.sampling import PresencePenalty
+
+    class Mtp(nn.Module):
+        def __call__(self, hidden_states, tokens, embed_tokens, cache):
+            return hidden_states, hidden_states
+
+    class Language(nn.Module):
+        _omlx_mtp_head_prenorm = True
+
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(tie_word_embeddings=False)
+            self.model = SimpleNamespace(embed_tokens=None)
+            self.mtp = Mtp()
+            self.lm_head = nn.Linear(256, 1 << 16, bias=False)
+
+        def mtp_forward(self, *args, **kwargs):
+            raise AssertionError("coarse path must not call mtp_forward")
+
+    Language.mtp_forward._omlx_lm_head_logits = True
+    mx.random.seed(15)
+    lang = Language()
+    hidden = mx.random.normal((1, 2, 256))
+    h_last = hidden[0, -1]
+    # Tokens 100, 200, 300, 400 lead by a margin the 3-bit copy keeps.
+    weight = lang.lm_head.weight * 0.01
+    for tok, logit in ((100, 40.0), (200, 30.0), (300, 20.0), (400, 10.0)):
+        weight[tok] = h_last * (logit / mx.sum(h_last * h_last))
+    lang.lm_head.weight = weight.astype(mx.bfloat16)
+    hidden = hidden.astype(mx.bfloat16)
+    committed = mx.array([1, 2], dtype=mx.uint32)
+    prev_buf = mx.array([100, 7, 100], dtype=mx.int32)
+    mx.eval(lang.parameters(), hidden, committed, prev_buf)
+
+    pen = PresencePenalty(1.0e4, 20)
+    state = bg._MtpState(uid=0, mtp_cache=[], depth=3)
+    gen_batch = SimpleNamespace(
+        model=lang,
+        samplers=[lambda lp: mx.argmax(lp, -1)],
+        logits_processors=[[pen]],
+    )
+    bg._chain_next_drafts(gen_batch, state, hidden, committed, prev_buf)
+    mx.eval(state.drafts)
+
+    dense = lang.lm_head(hidden[:, -1, :]).astype(mx.float32)
+    drafts = state.drafts.tolist()
+    for j in range(3):
+        toks = [mx.array([d], dtype=mx.uint32) for d in drafts[:j]]
+        history = bg._draft_history(prev_buf, committed[-1:], toks)
+        assert drafts[j] == mx.argmax(pen(history, dense + 0)).item()
+    assert drafts == [200, 300, 400]
+
+    # Candidates take the penalty the dense row gives the same logits.
+    head = bg._coarse_draft_head(lang)
+    history = bg._draft_history(prev_buf, committed[-1:], [])
+    soft = PresencePenalty(5.0, 20)
+    ids, exact = head._candidate_logits(hidden)
+    cols = ids.astype(mx.int32)
+    row = mx.put_along_axis(mx.full(dense.shape, -1.0e9), cols, exact, axis=-1)
+    want = mx.take_along_axis(soft(history, row), cols, axis=-1)
+    ids_p, lp = head.candidates(hidden, history, [soft])
+    assert mx.array_equal(ids_p, ids).item()
+    assert mx.allclose(lp, want - mx.logsumexp(want), atol=1e-5).item()
+    assert not mx.allclose(lp, exact - mx.logsumexp(exact), atol=1e-3).item()
 
 
 def test_batch_park_verdict_outlives_its_cohort():
