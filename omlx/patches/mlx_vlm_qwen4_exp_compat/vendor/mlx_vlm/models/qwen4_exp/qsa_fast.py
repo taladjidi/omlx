@@ -90,6 +90,10 @@ _DECODE_SELECT_FAILED: dict[tuple, str] = {}
 _DECODE_SELECT_DIVISORS: dict[int, mx.array] = {}
 _DECODE_SELECT_MAX_ROWS = 16
 _DECODE_SELECT_MAX_TQ_BYTES = 8192
+# Rows per grouped FP32 score GEMM. Source: the grouped product is tested
+# bit-equal to per-row products for windows of 2-4 rows
+# (tests/test_qwen4_verify_attention_rows.py).
+_GROUPED_SCORE_ROWS = 4
 _FUSED_SCORE_SELECT_EXACT: dict[tuple, bool] = {}
 _BATCHED_SCORES_EXACT: dict[tuple, bool] = {}
 _SCORE_PROBE_KERNEL = None
@@ -1570,12 +1574,14 @@ def grouped_indexer_head_scores(
     four rows: the grouped product is tested bit-equal to per-row products
     for windows of 2-4 rows (tests/test_qwen4_verify_attention_rows.py)."""
 
-    if queries.shape[1] <= 4:
+    if queries.shape[1] <= _GROUPED_SCORE_ROWS:
         return _portable_indexer_head_scores(queries, pooled_keys, head_dim)
     return mx.concatenate(
         [
-            _portable_indexer_head_scores(queries[:, r : r + 4], pooled_keys, head_dim)
-            for r in range(0, queries.shape[1], 4)
+            _portable_indexer_head_scores(
+                queries[:, r : r + _GROUPED_SCORE_ROWS], pooled_keys, head_dim
+            )
+            for r in range(0, queries.shape[1], _GROUPED_SCORE_ROWS)
         ],
         axis=1,
     )

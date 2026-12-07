@@ -14,6 +14,7 @@ indexer, 2048-token budget), synthetic 6-bit weights.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
 
 import mlx.core as mx
@@ -243,6 +244,13 @@ def _bit_equal(a: mx.array, b: mx.array) -> bool:
     return a.shape == b.shape and a.dtype == b.dtype and mx.array_equal(a, b).item()
 
 
+def _record_call(fn, results, *args, **kwargs):
+    """Call ``fn`` and append its result to ``results``."""
+    out = fn(*args, **kwargs)
+    results.append(out)
+    return out
+
+
 @pytest.mark.parametrize(
     "context,rows",
     [(2060, 2), (2060, 3), (2060, 16), (16382, 2), (16382, 3), (16382, 8)],
@@ -411,12 +419,11 @@ def test_gathered_verify_rows_take_one_native_attention(
     results = []
     rows_path = language.gathered_qsa_decode_rows
 
-    def spy(*args, **kwargs):
-        out = rows_path(*args, **kwargs)
-        results.append(out)
-        return out
-
-    monkeypatch.setattr(language, "gathered_qsa_decode_rows", spy)
+    monkeypatch.setattr(
+        language,
+        "gathered_qsa_decode_rows",
+        functools.partial(_record_call, rows_path, results),
+    )
     attn, cache = shared_prefill(32770)
     reference = _copy_cache(cache)
     mx.random.seed(208 + width)
