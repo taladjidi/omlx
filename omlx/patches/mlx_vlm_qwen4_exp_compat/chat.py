@@ -23,6 +23,11 @@ class SegmentIdsCache:
         self._chars = 0
         self._lock = threading.Lock()
 
+    def __deepcopy__(self, memo):
+        # Shared across copies, as the `functools.lru_cache` wrapper it replaced:
+        # the engine deep-copies the tokenizer at start.
+        return self
+
     def __call__(self, text, *args, **kwargs):
         key = (text, args, tuple(sorted(kwargs.items())))
         with self._lock:
