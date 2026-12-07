@@ -19,10 +19,16 @@ from __future__ import annotations
 import functools
 import math
 import secrets
+from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence
 
 import mlx.core as mx
 import numpy as np
+from mlx_lm.sample_utils import make_frequency_penalty, make_repetition_penalty
+
+# Tokens of history each penalty reads, in tokens: the context-size default of
+# mlx_lm.sample_utils.make_logits_processors, which the scheduler always used.
+PENALTY_CONTEXT_TOKENS = 20
 
 
 def seed_request_stream(seed: int | None) -> None:
@@ -529,6 +535,73 @@ def make_no_repeat_ngram_processor(
         return mx.where(banned[:vocab], -mx.inf, logits)
 
     return no_repeat_ngram_processor
+
+
+@dataclass(frozen=True)
+class PresencePenalty:
+    """The presence-penalty logits processor, also applicable to candidates.
+
+    ``__call__`` is ``mlx_lm.sample_utils.make_presence_penalty``'s processor
+    statement for statement, so dense logits come out unchanged. Being a
+    class, MTP draft chains can recognise it and apply it to the few
+    candidates they score (``on_candidates``) instead of the whole vocabulary.
+    """
+
+    penalty: float
+    context_size: int
+
+    def __call__(self, tokens, logits: mx.array) -> mx.array:
+        if len(tokens) > 0:
+            tokens = tokens[-self.context_size :]
+            logits[:, tokens] -= self.penalty
+        return logits
+
+    def on_candidates(
+        self, tokens: mx.array, ids: mx.array, logits: mx.array
+    ) -> mx.array:
+        """``logits`` of vocabulary ``ids`` (both ``(1, M)``), penalized as dense.
+
+        A token seen in the last ``context_size`` of ``tokens`` loses
+        ``penalty`` once, however often it occurred, like the dense scatter.
+        """
+        if tokens.size == 0:
+            return logits
+        recent = tokens[-self.context_size :].astype(ids.dtype)
+        seen = mx.any(ids[..., None] == recent, axis=-1)
+        return mx.where(seen, logits - self.penalty, logits)
+
+
+def make_penalty_processors(
+    repetition_penalty: float,
+    repetition_context_size: int | None,
+    presence_penalty: float,
+    frequency_penalty: float,
+) -> list[Callable[[mx.array, mx.array], mx.array]]:
+    """The penalty processors of ``mlx_lm.sample_utils.make_logits_processors``.
+
+    Same order (repetition, presence, frequency) and contexts; a neutral
+    penalty (repetition 1, presence or frequency 0) adds no processor. The
+    presence penalty is a :class:`PresencePenalty`.
+    """
+    processors: list[Callable[[mx.array, mx.array], mx.array]] = []
+    if repetition_penalty not in (0.0, 1.0):
+        processors.append(
+            make_repetition_penalty(
+                repetition_penalty,
+                (
+                    PENALTY_CONTEXT_TOKENS
+                    if repetition_context_size is None
+                    else repetition_context_size
+                ),
+            )
+        )
+    if presence_penalty != 0.0:
+        processors.append(PresencePenalty(presence_penalty, PENALTY_CONTEXT_TOKENS))
+    if frequency_penalty != 0.0:
+        processors.append(
+            make_frequency_penalty(frequency_penalty, PENALTY_CONTEXT_TOKENS)
+        )
+    return processors
 
 
 _FUSED_TOPK_SAMPLE_SOURCE = """
