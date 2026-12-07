@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end tests for SSD-only GDN sidecars plus normal KV blocks."""
 
+from functools import partial
 from unittest.mock import MagicMock
 
 import mlx.core as mx
@@ -1187,76 +1188,95 @@ def test_split_store_persists_tail_sidecar_and_restores(tmp_path, recurrent_arra
         ssd.close()
 
 
+def _counting_loader(boundary, loads, path):
+    """GDN checkpoint loader that records every sidecar it reads."""
+    loads.append(path)
+    return boundary.load_file(path)
+
+
+def _open_resident_cache(cache_dir):
+    """Split-GDN prefix cache on ``cache_dir``: (prefix, ssd, boundary, loads)."""
+    paged = PagedCacheManager(
+        block_size=BLOCK_SIZE,
+        max_blocks=100,
+        model_name="hybrid-model",
+        initial_blocks=100,
+    )
+    ssd = PagedSSDCacheManager(
+        cache_dir=cache_dir,
+        max_size_bytes=100 * 1024**2,
+        expected_model_name="hybrid-model",
+        expected_num_layers=2,
+        expected_block_size=BLOCK_SIZE,
+        expected_layer_cache_types=LAYER_TYPES,
+        gdn_ssd_split_enabled=True,
+    )
+    paged.set_paged_ssd_cache_manager(ssd)
+    boundary = BoundarySnapshotSSDStore(cache_dir, pending_max_bytes=1024**2)
+    prefix = BlockAwarePrefixCache(
+        model=_HybridModel(2),
+        paged_cache_manager=paged,
+        paged_ssd_cache_manager=ssd,
+        gdn_ssd_split_enabled=True,
+    )
+    loads = []
+    prefix.set_gdn_checkpoint_loader(partial(_counting_loader, boundary, loads))
+    return prefix, ssd, boundary, loads
+
+
+def _store_resident(prefix, ssd, boundary, request_id, tokens, offset):
+    """Store 11 ``tokens`` tail-terminal and resident; GDN at n is offset + n."""
+    for token_count in (4, 8, 11):
+        extracted = _hybrid_extracted(token_count, offset + token_count)
+        assert boundary.save(
+            request_id,
+            token_count,
+            [MagicMock()],
+            lambda _snapshot, extracted=extracted: (extracted, None),
+        )
+    provider = _BoundarySnapshotProvider(
+        boundary,
+        request_id,
+        [4, 8],
+        {},
+        paged_ssd_manager=ssd,
+        tail_terminal_token_count=11,
+    )
+    # KV runs past the stored tokens (prompt + output); GDN ends at them.
+    cache_data = _hybrid_extracted(13, offset + 11.0)
+    stored = prefix.store_cache(
+        request_id,
+        tokens,
+        cache_data,
+        boundary_snapshots=provider,
+        _store_tail_terminal=True,
+        keep_resident=True,
+    )
+    assert stored is not None and stored.num_tokens == 11
+    prefix.paged_cache.release_for_eviction(stored.block_ids)
+    prefix.clear_request_entry(request_id)
+    return cache_data
+
+
+def _state_bytes(cache_data):
+    return sum(a.nbytes for layer in cache_data for a in layer["state"])
+
+
+def _restore(prefix, request_id, prompt, extra_keys=None):
+    """Fetch and reconstruct ``prompt``; the restored caches, or None on a miss."""
+    table, _ = prefix.fetch_cache(request_id, prompt, extra_keys=extra_keys)
+    restored = None if table is None else prefix.reconstruct_cache(table)
+    prefix.release_cache(request_id)
+    return restored
+
+
 def test_resident_tail_restores_without_ssd_then_from_ssd_after_restart(tmp_path):
     """The next step takes the stored request's arrays; a restart reads SSD."""
     cache_dir = tmp_path / "cache"
-
-    def open_cache():
-        paged = PagedCacheManager(
-            block_size=BLOCK_SIZE,
-            max_blocks=100,
-            model_name="hybrid-model",
-            initial_blocks=100,
-        )
-        ssd = PagedSSDCacheManager(
-            cache_dir=cache_dir,
-            max_size_bytes=100 * 1024**2,
-            expected_model_name="hybrid-model",
-            expected_num_layers=2,
-            expected_block_size=BLOCK_SIZE,
-            expected_layer_cache_types=LAYER_TYPES,
-            gdn_ssd_split_enabled=True,
-        )
-        paged.set_paged_ssd_cache_manager(ssd)
-        boundary = BoundarySnapshotSSDStore(cache_dir, pending_max_bytes=1024**2)
-        prefix = BlockAwarePrefixCache(
-            model=_HybridModel(2),
-            paged_cache_manager=paged,
-            paged_ssd_cache_manager=ssd,
-            gdn_ssd_split_enabled=True,
-        )
-        loads = []
-
-        def load_file(path):
-            loads.append(path)
-            return boundary.load_file(path)
-
-        prefix.set_gdn_checkpoint_loader(load_file)
-        return prefix, ssd, boundary, loads
-
     tokens = list(range(11))
-    prefix, ssd, boundary, loads = open_cache()
+    prefix, ssd, boundary, loads = _open_resident_cache(cache_dir)
     try:
-        request_id = "agent-step-1"
-        for token_count in (4, 8, 11):
-            extracted = _hybrid_extracted(token_count, float(token_count))
-            assert boundary.save(
-                request_id,
-                token_count,
-                [MagicMock()],
-                lambda _snapshot, extracted=extracted: (extracted, None),
-            )
-        provider = _BoundarySnapshotProvider(
-            boundary,
-            request_id,
-            [4, 8],
-            {},
-            paged_ssd_manager=ssd,
-            tail_terminal_token_count=11,
-        )
-        # KV runs past the stored tokens (prompt + output); GDN ends at them.
-        cache_data = _hybrid_extracted(13, 11.0)
-        stored = prefix.store_cache(
-            request_id,
-            tokens,
-            cache_data,
-            boundary_snapshots=provider,
-            _store_tail_terminal=True,
-            keep_resident=True,
-        )
-        assert stored is not None and stored.num_tokens == 11
-        prefix.paged_cache.release_for_eviction(stored.block_ids)
-        prefix.clear_request_entry(request_id)
+        cache_data = _store_resident(prefix, ssd, boundary, "agent-step-1", tokens, 0)
 
         assert prefix.ssd_prefetch_candidates(tokens + [99]) == []
         hit_table, remaining = prefix.fetch_cache("agent-step-2", tokens + [99])
@@ -1280,31 +1300,18 @@ def test_resident_tail_restores_without_ssd_then_from_ssd_after_restart(tmp_path
         prefix.release_cache("agent-step-2b")
 
         # A chain that fits stays; past the byte budget it goes and SSD serves.
-        stored = prefix.store_cache(
-            request_id,
-            tokens,
-            cache_data,
-            boundary_snapshots=provider,
-            _store_tail_terminal=True,
-            keep_resident=True,
-        )
-        prefix.paged_cache.release_for_eviction(stored.block_ids)
-        prefix.clear_request_entry(request_id)
+        cache_data = _store_resident(prefix, ssd, boundary, "agent-step-1", tokens, 0)
         assert prefix.trim_resident_prefixes(0) == 0
-        assert prefix.trim_resident_prefixes(-1) == sum(
-            a.nbytes for layer in cache_data for a in layer["state"]
-        )
+        assert prefix.trim_resident_prefixes(-1) == _state_bytes(cache_data)
         loads.clear()
         ssd_loads.reset_mock()
-        evicted, _ = prefix.fetch_cache("agent-step-2c", tokens + [99])
-        assert prefix.reconstruct_cache(evicted) is not None
+        assert _restore(prefix, "agent-step-2c", tokens + [99]) is not None
         assert ssd_loads.call_count > 0 and loads
-        prefix.release_cache("agent-step-2c")
     finally:
         boundary.shutdown()
         ssd.close()
 
-    prefix, ssd, boundary, loads = open_cache()
+    prefix, ssd, boundary, loads = _open_resident_cache(cache_dir)
     try:
         hit_table, remaining = prefix.fetch_cache("after-restart", tokens + [99])
         assert hit_table.num_tokens == 11 and remaining == [99]
@@ -1312,6 +1319,58 @@ def test_resident_tail_restores_without_ssd_then_from_ssd_after_restart(tmp_path
         assert loads
         assert restored[0].keys_and_values()[0].shape[2] == 11
         assert float(restored[1].cache[0][0, 0, 0]) == pytest.approx(11.0)
+    finally:
+        boundary.shutdown()
+        ssd.close()
+
+
+def test_resident_is_not_handed_to_a_prompt_that_does_not_extend_it(tmp_path):
+    """A different token below n, the same tokens, or other extra keys miss it."""
+    tokens = list(range(11))
+    prefix, ssd, boundary, _loads = _open_resident_cache(tmp_path / "cache")
+    try:
+        cache_data = _store_resident(prefix, ssd, boundary, "agent-step-1", tokens, 0)
+        resident_gdn = cache_data[1]["state"][0]
+        for request_id, prompt, extra_keys in (
+            ("below-n", [*tokens[:9], 77, tokens[10], 99], None),
+            ("equal-length", tokens, None),
+            ("extra-keys", [*tokens, 99], ("image",)),
+        ):
+            restored = _restore(prefix, request_id, prompt, extra_keys)
+            assert restored is None or restored[1].cache[0] is not resident_gdn
+            assert prefix.resident_prefix_bytes() == _state_bytes(cache_data)
+        assert _restore(prefix, "agent-step-2", tokens + [99])[1].cache[0] is (
+            resident_gdn
+        )
+    finally:
+        boundary.shutdown()
+        ssd.close()
+
+
+def test_new_request_displaces_the_oldest_residents_for_its_prompt(tmp_path):
+    """Oldest first until the displaced tokens cover the prompt; a hit keeps all."""
+    first, second = list(range(11)), list(range(100, 111))
+    prefix, ssd, boundary, _loads = _open_resident_cache(tmp_path / "cache")
+    try:
+        first_data = _store_resident(prefix, ssd, boundary, "a-1", first, 0)
+        second_data = _store_resident(prefix, ssd, boundary, "b-1", second, 100)
+        assert prefix.displace_resident_prefixes(first + [99], None, None, None) == 0
+        new_prompt = list(range(200, 211))
+        assert prefix.displace_resident_prefixes(
+            new_prompt, None, None, None
+        ) == _state_bytes(first_data)
+        second_gdn = second_data[1]["state"][0]
+        assert _restore(prefix, "b-2", second + [99])[1].cache[0] is second_gdn
+        assert _restore(prefix, "a-2", first + [99])[1].cache[0] is not (
+            first_data[1]["state"][0]
+        )
+
+        first_data = _store_resident(prefix, ssd, boundary, "a-1", first, 0)
+        second_data = _store_resident(prefix, ssd, boundary, "b-1", second, 100)
+        assert prefix.displace_resident_prefixes(
+            [*new_prompt, 211], None, None, None
+        ) == _state_bytes(first_data) + _state_bytes(second_data)
+        assert prefix.resident_prefix_bytes() == 0
     finally:
         boundary.shutdown()
         ssd.close()
