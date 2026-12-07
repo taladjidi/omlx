@@ -5461,6 +5461,14 @@ class Scheduler:
         held = min(held - own_prefix_bytes, reserved)
         return int(max(0, held) * self._hot_cache_limit_factor())
 
+    def _releasable_resident_credit(self, own_prefix_bytes: int) -> int:
+        """Resident chain bytes admission releases, less the request's own prefix."""
+        if self.block_aware_cache is None:
+            return 0
+        return max(
+            0, self.block_aware_cache.resident_prefix_bytes() - own_prefix_bytes
+        )
+
     def _prefill_abort_description(self) -> tuple[int, int, float]:
         """Return (base cap, safety cap, margin) for diagnostics."""
         base_cap = self._memory_abort_limit_bytes or self._memory_hard_limit_bytes
@@ -13537,6 +13545,22 @@ class Scheduler:
         hard_limit = self._admission_limit_bytes()
         peak = est.kv_exact + est.transient
 
+        if (
+            self.block_aware_cache is not None
+            and self.block_aware_cache.resident_prefix_bytes() > 0
+            and (
+                est.estimated > hard_limit
+                or self._preflight_safety_rejection(
+                    est=est, current_usage_bytes=current
+                )
+                is not None
+            )
+        ):
+            # Resident chains are on loan: release them before pausing or rejecting.
+            self.block_aware_cache.drop_resident_prefixes()
+            _sync_and_clear_cache(self._stream)
+            return Scheduler._preflight_memory_check(self, request)
+
         if est.estimated > hard_limit:
             # Try LRU eviction first (upstream's predictive-throttle
             # path): if eviction can free enough headroom this raises
@@ -13753,9 +13777,10 @@ class Scheduler:
 
             request_id = f"preflight-{_uuid.uuid4().hex[:8]}"
 
+        own_prefix_bytes = self._cached_prefix_bytes(cached_tokens)
         hot_cache_credit = self._releasable_hot_cache_credit(
-            self._cached_prefix_bytes(cached_tokens)
-        )
+            own_prefix_bytes
+        ) + self._releasable_resident_credit(own_prefix_bytes)
         admission_limit = self._admission_limit_bytes()
         if est.estimated - hot_cache_credit > admission_limit:
             message = self._format_rejection_message(
@@ -13836,10 +13861,11 @@ class Scheduler:
         if est is None:
             return None
 
-        # Evict models only for what the hot cache cannot give back.
+        # Evict models only for what the hot cache and residents cannot give back.
+        own_prefix_bytes = self._cached_prefix_bytes(cached_tokens)
         hot_cache_credit = self._releasable_hot_cache_credit(
-            self._cached_prefix_bytes(cached_tokens)
-        )
+            own_prefix_bytes
+        ) + self._releasable_resident_credit(own_prefix_bytes)
         admission_limit = self._admission_limit_bytes()
         if est.estimated - hot_cache_credit > admission_limit:
             return PrefillEvictionRequest(
@@ -14098,6 +14124,17 @@ class Scheduler:
             ):
                 # Past the soft limit only this request's own resident chain stays.
                 self.block_aware_cache.drop_resident_prefixes(request.prompt_token_ids)
+            if (
+                self.block_aware_cache is not None
+                and self.block_aware_cache.displace_resident_prefixes(
+                    request.prompt_token_ids,
+                    request.vlm_extra_keys_for_cache,
+                    request.vlm_extra_key_token_start_for_cache,
+                    request.vlm_extra_key_ranges_for_cache,
+                )
+            ):
+                # Displaced arrays leave the pool before this request is charged.
+                _sync_and_clear_cache(self._stream)
 
             # Prefix cache reconstruction must run on the per-engine stream.
             # The reconstruct chain (mx.concatenate in prefix_cache /

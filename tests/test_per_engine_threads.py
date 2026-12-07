@@ -426,6 +426,12 @@ class TestPrefixCacheReconstructStream:
             def record_cache_result(self, num_tokens, cached_tokens):
                 recorded_results.append((num_tokens, cached_tokens))
 
+            def displace_resident_prefixes(self, tokens, *extra_keys):
+                return 0
+
+            def resident_prefix_bytes(self):
+                return 0
+
         scheduler.block_aware_cache = RecordingBlockAwareCache()
 
         request = Request(

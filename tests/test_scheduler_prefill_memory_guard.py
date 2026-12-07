@@ -187,6 +187,29 @@ def test_preflight_does_not_charge_a_resumed_request_for_its_own_reserve():
         assert scheduler._preflight_memory_check(req) is None
 
 
+def test_preflight_releases_resident_chains_instead_of_rejecting():
+    """Resident chains are on loan: admission drops them before it rejects."""
+    scheduler = _make_scheduler()
+    scheduler._prefill_memory_guard = True
+    scheduler._memory_abort_limit_bytes = 10**18
+    est = scheduler._admission_estimate(
+        num_prompt_tokens=65536, cached_tokens=0, current=0
+    )
+    scheduler._memory_hard_limit_bytes = est.estimated
+    resident = 1024**3
+    scheduler.block_aware_cache = MagicMock()
+    scheduler.block_aware_cache.resident_prefix_bytes.side_effect = [resident, 0]
+    with (
+        patch("omlx.scheduler.mx.get_active_memory", return_value=0),
+        patch("omlx.scheduler.get_phys_footprint", side_effect=[resident, 0]),
+        patch("omlx.scheduler._sync_and_clear_cache") as clear,
+    ):
+        assert scheduler._preflight_memory_check(_make_request(65536)) is None
+
+    scheduler.block_aware_cache.drop_resident_prefixes.assert_called_once_with()
+    clear.assert_called_once_with(scheduler._stream)
+
+
 def test_route_preflight_requests_eviction_before_safety_cap_rejection(monkeypatch):
     scheduler = _make_scheduler()
     scheduler._prefill_memory_guard = True
