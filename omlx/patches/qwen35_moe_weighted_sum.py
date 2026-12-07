@@ -17,7 +17,11 @@ from typing import Any
 
 import mlx.core as mx
 
-from .deepseek_v4.switch_layers import _block_config, _build_mxfp4_blocks
+from .deepseek_v4.switch_layers import (
+    _block_config,
+    _build_mxfp4_blocks,
+    _nax_prefers_stock,
+)
 from .m5_gather_qmm import fused_gate_up_activation
 from .m5_gather_qmm_a8 import try_routed_a8
 from .moe_routes import sort_routes
@@ -27,10 +31,11 @@ logger = logging.getLogger(__name__)
 _PATCHED = False
 # Shorter prefill chunks keep the stock body.
 _MIN_TOKENS = 1024
-# Affine layouts instantiated for affine_gather_qmm_blocks
-# (custom_kernels/quant_matmul/csrc/gather_qmm.metal, bm 16 and 32).
+# Affine layout measured for affine_gather_qmm_blocks on this path: 4-bit, group 64
+# (M3 Max, 8.91 -> 8.37 ms per layer at 1300 tokens,
+# bench/artifacts-20261207/prefill/REPORT.md). Other widths keep gather_qmm.
 _AFFINE_BLOCK_GROUP_SIZE = 64
-_AFFINE_BLOCK_BITS = (2, 3, 4, 6, 8)
+_AFFINE_BLOCK_BITS = (4,)
 
 
 def _native_weighted_sum():
@@ -98,6 +103,9 @@ def _affine_block_plan(
     from omlx.custom_kernels.quant_matmul import fast
 
     if not fast.has_symbol("affine_gather_qmm_blocks"):
+        return None
+    # NAX gather_qmm beats the block kernels at prefill sizes (see _NAX_STOCK_MIN_ROUTES).
+    if _nax_prefers_stock(idx.size):
         return None
     if not all(_affine_block_eligible(p, x_sorted.dtype) for p in projections):
         return None
