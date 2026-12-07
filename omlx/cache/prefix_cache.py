@@ -128,6 +128,8 @@ _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 # one entry per agent at up to six parallel agents (20 KiB/token + 61 MiB of
 # GDN state each on Qwen4-35B-A3B). SSD keeps every entry durable.
 _RESIDENT_PREFIX_MAX_ENTRIES = 6
+# Attention caches whose serialized state is cut to the stored tokens on axis 2.
+_RESIDENT_SEQUENCE_CACHE_TYPES = ("KVCache", "QSAKVCache")
 
 
 # Bounded paged-SSD restore (see _drop_superseded_arrays_snapshots and
@@ -5610,7 +5612,10 @@ class BlockAwarePrefixCache(CacheManager):
         n = len(tokens)
         names = [layer.get("class_name") for layer in cache_data]
         if not all(
-            (name == "KVCache" and layer["state"][0].shape[2] >= n)
+            (
+                name in _RESIDENT_SEQUENCE_CACHE_TYPES
+                and layer["state"][0].shape[2] >= n
+            )
             or CacheTypeRegistry.is_arrays_family(name)
             for name, layer in zip(names, cache_data)
         ):
@@ -5673,17 +5678,18 @@ class BlockAwarePrefixCache(CacheManager):
         caches = []
         for name, layer in zip(entry.layer_cache_types, entry.layers):
             handler = CacheTypeRegistry.get_handler_by_class_name(name)
-            if name == "KVCache":
-                keys, values = layer["state"][:2]
+            state = tuple(layer["state"])
+            if name in _RESIDENT_SEQUENCE_CACHE_TYPES:
+                sliced = handler.slice_state(
+                    {"keys": state[0], "values": state[1], "states": state}, 0, n
+                )
                 caches.append(
-                    handler.reconstruct_cache(
-                        {"keys": keys[:, :, :n, :], "values": values[:, :, :n, :]}
-                    )
+                    handler.reconstruct_cache(sliced, layer.get("meta_state"))
                 )
             else:
                 caches.append(
                     handler.reconstruct_cache(
-                        {"states": list(layer["state"])},
+                        {"states": list(state)},
                         layer.get("meta_state"),
                         token_count=n,
                     )
