@@ -6078,17 +6078,17 @@ class Scheduler:
         plans, total = plan(True)
         if not plans:
             return 0
-        # A prefix restored from the SSD cache may still be lazy. Load it
-        # before measuring, so this check and the chunk guard see it.
-        with mx.stream(self._stream):
-            mx.eval(
-                [
-                    a
-                    for c, _ in plans
-                    for a in (getattr(c, "keys", None), getattr(c, "values", None))
-                    if isinstance(a, mx.array)
-                ]
-            )
+        held = [
+            a
+            for c, _ in plans
+            for a in (getattr(c, "keys", None), getattr(c, "values", None))
+            if isinstance(a, mx.array)
+        ]
+        # A prefix restored from the SSD cache may still be lazy: each grow
+        # below then reads it one cache at a time, through buffers the next
+        # cache reuses. Counting it as new memory keeps that path under the
+        # target; only near the target is it loaded first and measured.
+        clear_each = False
         target = Scheduler._prefill_peak_target(self)
         if target > 0:
             current = self._current_usage_bytes()
@@ -6096,6 +6096,11 @@ class Scheduler:
                 Scheduler._admission_charge_tokens(self, int(tokens)), int(tokens)
             )
             floor = chunk if Scheduler._prefill_shares_memory(self, request_id) else 0
+            clear_each = current + sum(a.nbytes for a in held) + total + chunk > target
+            if clear_each:
+                with mx.stream(self._stream):
+                    mx.eval(held)
+                current = self._current_usage_bytes()
             if current + total + chunk > target:
                 exact_plans, exact_total = plan(False)
                 pool = self._last_mlx_cache_memory_bytes
@@ -6129,15 +6134,18 @@ class Scheduler:
                     target / 1024**3,
                 )
                 return 0
+        del held  # the grows must hold the only references to the old buffers
         with mx.stream(self._stream):
             for c, capacity in plans:
                 if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
                     mx.eval(_grow_kv_capacity(c, capacity))
                 else:
                     mx.eval(c.reserve_prefill_capacity(capacity))
-                # Return each replaced buffer before growing the next cache,
-                # so a large restored prefix is never held twice across all
-                # layers. Nothing later reuses these sizes.
+                # A loaded prefix is held twice until its old buffers are
+                # returned; near the target they go back after each cache.
+                if clear_each:
+                    _sync_and_clear_cache(self._stream)
+            if not clear_each:
                 _sync_and_clear_cache(self._stream)
         self._prefill_chunk_pool = None
         logger.info(

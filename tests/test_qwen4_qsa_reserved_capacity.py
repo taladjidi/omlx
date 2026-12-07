@@ -257,3 +257,58 @@ def test_reserved_qsa_prefill_and_decode_match_unreserved_model():
         actual = model(token, cache=reserved).logits
         mx.eval(expected, actual)
         assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu, reason="Metal buffer pool")
+def test_lazy_restored_kv_grows_without_holding_the_prefix_twice(tmp_path, monkeypatch):
+    import omlx.scheduler as scheduler_module
+
+    layers, tokens, blocks = 10, 8192, 4
+    shape = (1, 2, tokens // blocks, 256)
+    path = str(tmp_path / "prefix.safetensors")
+    mx.save_safetensors(
+        path,
+        {
+            f"{name}{i}_{b}": mx.full(shape, i, dtype=mx.bfloat16)
+            for i in range(layers)
+            for name in "kv"
+            for b in range(blocks)
+        },
+    )
+    loaded = mx.load(path)  # lazy, like a prefix restored from the SSD cache
+    caches = []
+    for i in range(layers):
+        cache = language.QSAKVCache()
+        cache.step = 1024
+        k, v = (
+            mx.concatenate([loaded[f"{name}{i}_{b}"] for b in range(blocks)], axis=2)
+            for name in "kv"
+        )
+        cache.state = (k, v, None, None)
+        caches.append(cache)
+    del loaded, k, v
+    pools = []
+    monkeypatch.setattr(
+        scheduler_module,
+        "_sync_and_clear_cache",
+        lambda stream=None: pools.append(mx.get_cache_memory()),
+    )
+    ns = SimpleNamespace(_stream=mx.default_stream(mx.gpu), _memory_hard_limit_bytes=0)
+    mx.synchronize()
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    before = mx.get_active_memory()
+
+    assert Scheduler._reserve_prefill_capacity(ns, caches, tokens + 1) == layers
+
+    layer = 2 * tokens * 2 * 256 * 2  # restored K+V bytes of one layer
+    final = sum(c.keys.nbytes + c.values.nbytes for c in caches)
+    assert final == layers * 2 * 10 * 1024 * 2 * 256 * 2
+    # Each layer reads its blocks and grows through one layer of transients
+    # the next layer reuses, instead of loading the whole prefix first. The
+    # grow's scalar operands (fill value, slice start) add a few bytes.
+    assert mx.get_peak_memory() - before <= final + 2 * layer + 1024
+    assert len(pools) == 1 and pools[0] <= 2 * layer
+    for i, c in enumerate(caches):
+        assert c.offset == tokens
+        assert mx.all(c.state[0] == i).item() and mx.all(c.state[1] == i).item()
