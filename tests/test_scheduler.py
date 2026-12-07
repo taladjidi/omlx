@@ -542,6 +542,34 @@ class TestSchedulerAddRequest:
         assert list(scheduler.waiting) == [first]
         assert second.is_finished()
 
+    def test_abort_of_unqueued_request_survives_until_queued(
+        self, mock_model, mock_tokenizer
+    ):
+        """An add+abort landing after the queue swap is not dropped."""
+        scheduler = Scheduler(model=mock_model, tokenizer=mock_tokenizer)
+        queued = Request(
+            request_id="queued", prompt=[1, 2], sampling_params=SamplingParams()
+        )
+        late = Request(
+            request_id="late", prompt=[3, 4], sampling_params=SamplingParams()
+        )
+        scheduler.add_request(queued)
+        scheduler._queue_submitted()
+
+        scheduler.add_request(late)
+        scheduler.abort_request("late")
+        scheduler._process_pending_aborts()
+
+        assert "late" in scheduler._pending_abort_ids
+        assert not late.is_finished()
+
+        scheduler._queue_submitted()
+        scheduler._process_pending_aborts()
+
+        assert late.is_finished()
+        assert "late" not in scheduler._pending_abort_ids
+        assert list(scheduler.waiting) == [queued]
+
     def test_waiting_cap_counts_submitted_requests(self, mock_model, mock_tokenizer):
         from omlx.exceptions import SchedulerQueueFullError
 

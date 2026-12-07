@@ -12833,9 +12833,18 @@ class Scheduler:
 
         Called from step() to ensure aborts are processed in the same
         execution context as generation (thread-safe).
+
+        An id whose request is still in ``_submitted`` (added after this
+        step's queue swap) stays pending: aborting it now would find nothing
+        and drop the abort, so the next step queues it and then aborts it.
         """
-        while self._pending_abort_ids:
-            request_id = self._pending_abort_ids.pop()
+        abort_ids = tuple(self._pending_abort_ids)
+        with self._submit_lock:
+            unqueued = {r.request_id for r in self._submitted}
+        for request_id in abort_ids:
+            if request_id in unqueued:
+                continue
+            self._pending_abort_ids.discard(request_id)
             self._do_abort_request(request_id)
 
     def _cleanup_prefill_abort_request(
