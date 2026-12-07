@@ -1852,14 +1852,24 @@ def _rows_attention(inputs, paddings, width, topk):
     )
 
 
+# topk 16: one partial 8-token tile per part. topk 64 and 100: 17 to 26 tokens per part,
+# several tiles and a partial tail (K/V registers carried across tiles). topk 62 at
+# width 1000: 248 tokens, whole tiles only.
 @pytest.mark.parametrize(
-    ("length", "paddings", "width"), [(1, [0, 37, 120], 400), (3, [9, 0], 333)]
+    ("length", "paddings", "width", "topk"),
+    [
+        (1, [0, 37, 120], 400, 16),
+        (3, [9, 0], 333, 16),
+        (1, [0, 37], 1200, 64),
+        (3, [9, 0, 50], 1500, 100),
+        (1, [0, 0], 1000, 62),
+    ],
 )
-def test_batched_rows_attention_matches_fp64_reference(length, paddings, width):
+def test_batched_rows_attention_matches_fp64_reference(length, paddings, width, topk):
     inputs = _rows_inputs(len(paddings), length, width, seed=length)
-    out = _rows_attention(inputs, paddings, width, 16)
+    out = _rows_attention(inputs, paddings, width, topk)
     assert out is not None
-    _assert_rows_match(out, inputs, paddings, width, 16)
+    _assert_rows_match(out, inputs, paddings, width, topk)
 
 
 def test_batched_rows_attention_skips_selection_past_the_gpu_pipeline_limit():
