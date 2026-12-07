@@ -17,6 +17,11 @@ from typing import Any
 
 import mlx.core as mx
 
+from .deepseek_v4.switch_layers import (
+    _block_config,
+    _build_mxfp4_blocks,
+    _nax_prefers_stock,
+)
 from .m5_gather_qmm import fused_gate_up_activation
 from .m5_gather_qmm_a8 import try_routed_a8
 from .moe_routes import sort_routes
@@ -26,6 +31,11 @@ logger = logging.getLogger(__name__)
 _PATCHED = False
 # Shorter prefill chunks keep the stock body.
 _MIN_TOKENS = 1024
+# Affine layout measured for affine_gather_qmm_blocks on this path: 4-bit, group 64
+# (M3 Max, 8.91 -> 8.37 ms per layer at 1300 tokens,
+# bench/artifacts-20261207/prefill/REPORT.md). Other widths keep gather_qmm.
+_AFFINE_BLOCK_GROUP_SIZE = 64
+_AFFINE_BLOCK_BITS = (4,)
 
 
 def _native_weighted_sum():
@@ -69,6 +79,64 @@ def _should_route(self: Any, x: mx.array, target_verify: bool, min_tokens: int) 
     # (qwen35_moe_gate_up patch, issue #2238).
     return hasattr(switch_mlp, "gate_up_proj") or (
         hasattr(switch_mlp, "up_proj") and hasattr(switch_mlp, "gate_proj")
+    )
+
+
+def _affine_block_eligible(proj: Any, dtype: mx.Dtype) -> bool:
+    biases = getattr(proj, "biases", None)
+    return (
+        getattr(proj, "mode", None) == "affine"
+        and getattr(proj, "group_size", None) == _AFFINE_BLOCK_GROUP_SIZE
+        and getattr(proj, "bits", None) in _AFFINE_BLOCK_BITS
+        and biases is not None
+        and "bias" not in proj
+        and proj["scales"].dtype == dtype
+        and biases.dtype == dtype
+    )
+
+
+def _affine_block_plan(
+    projections: tuple[Any, ...], x_sorted: mx.array, idx: mx.array
+) -> tuple[mx.array, mx.array, int] | None:
+    """Expert row blocks shared by every routed projection, or None when one
+    of them is not an affine layout the native block gather covers."""
+    from omlx.custom_kernels.quant_matmul import fast
+
+    if not fast.has_symbol("affine_gather_qmm_blocks"):
+        return None
+    # NAX gather_qmm beats the block kernels at prefill sizes (see _NAX_STOCK_MIN_ROUTES).
+    if _nax_prefers_stock(idx.size):
+        return None
+    if not all(_affine_block_eligible(p, x_sorted.dtype) for p in projections):
+        return None
+    bm, variant = _block_config(idx.size, "affine")
+    block_meta, block_count = _build_mxfp4_blocks(
+        idx, int(projections[0]["weight"].shape[0]), bm
+    )
+    return block_meta, block_count, variant
+
+
+def _routed_projection(
+    proj: Any,
+    x_sorted: mx.array,
+    idx: mx.array,
+    block_plan: tuple[mx.array, mx.array, int] | None,
+) -> mx.array:
+    if block_plan is None:
+        return proj(x_sorted, idx, sorted_indices=True)
+    from omlx.custom_kernels.quant_matmul import fast
+
+    block_meta, block_count, variant = block_plan
+    return fast.affine_gather_qmm_blocks(
+        x_sorted,
+        proj["weight"],
+        proj["scales"],
+        proj["biases"],
+        block_meta,
+        block_count,
+        proj.group_size,
+        proj.bits,
+        variant,
     )
 
 
@@ -122,19 +190,27 @@ def _native_switch_weighted_sum(
                 switch_mlp.activation,
                 token_rows=(x_tok, row_map),
             )
-        if x_act is None:
-            x_gate_up = gate_up(x_sorted, idx, sorted_indices=True)
-            x_gate, x_up = mx.split(x_gate_up, 2, axis=-1)
+        projections = (gate_up, switch_mlp.down_proj)
     else:
-        x_up = switch_mlp.up_proj(x_sorted, idx, sorted_indices=True)
-        x_gate = switch_mlp.gate_proj(x_sorted, idx, sorted_indices=True)
-    if x_act is None:
-        x_act = switch_mlp.activation(x_up, x_gate)
-    x_sorted = switch_mlp.down_proj(
-        x_act,
-        idx,
-        sorted_indices=True,
+        projections = (switch_mlp.up_proj, switch_mlp.gate_proj, switch_mlp.down_proj)
+    # The block gather is bit-identical to gather_qmm and reads each expert's
+    # rows as contiguous blocks (sorted routes), which the stock kernel does not.
+    block_plan = (
+        None
+        if switch_mlp.training or x_act is not None
+        else _affine_block_plan(projections, x_sorted, idx)
     )
+    if x_act is None:
+        if gate_up is not None:
+            x_gate_up = _routed_projection(gate_up, x_sorted, idx, block_plan)
+            x_gate, x_up = mx.split(x_gate_up, 2, axis=-1)
+        else:
+            x_up = _routed_projection(switch_mlp.up_proj, x_sorted, idx, block_plan)
+            x_gate = _routed_projection(
+                switch_mlp.gate_proj, x_sorted, idx, block_plan
+            )
+        x_act = switch_mlp.activation(x_up, x_gate)
+    x_sorted = _routed_projection(switch_mlp.down_proj, x_act, idx, block_plan)
     return weighted_sum(
         mx.contiguous(x_sorted),
         mx.contiguous(inv_order.astype(mx.uint32)),

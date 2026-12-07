@@ -19,6 +19,9 @@ namespace {
 
 using namespace mlx::core;
 
+// Query-head rows per Steel MMA fragment; GQA heads pad up to a multiple.
+constexpr int kMmaRows = 8;
+
 bool last_dim_contiguous(const array &arr) { return arr.strides(-1) == 1; }
 
 struct Qwen4QSASparseGQAParams {
@@ -75,7 +78,8 @@ public:
       return true;
     }
     if (q_offset < 0 || q_offset + q.shape(2) > k.shape(2) ||
-        !((dimension_tile == 32 && (key_tile == 128 || key_tile == 256)) ||
+        !((dimension_tile == 32 &&
+           (key_tile == 64 || key_tile == 128 || key_tile == 256)) ||
           (dimension_tile == 64 && (key_tile == 64 || key_tile == 128)))) {
       return true;
     }
@@ -100,7 +104,7 @@ public:
     const int gqa = q.shape(1) / k.shape(1);
     constexpr int dim = 256;
     constexpr int wm = 2;
-    constexpr int hpad = 16;
+    const int hpad = (gqa + kMmaRows - 1) / kMmaRows * kMmaRows;
 
     out.set_data(allocator::malloc(out.nbytes()));
     Qwen4QSASparseGQAParams params{
@@ -174,7 +178,7 @@ array sparse_gqa_attention(const array &queries, const array &keys,
     msg << "[attention.sparse_gqa_attention] expected "
         << "q=[1,16|24,M,256], k/v=[1,2,K,256], uint32 selected blocks="
         << "[1,1,M,512], q_offset>=0, (BK,DC) in "
-        << "{(128,32),(256,32),(64,64),(128,64)}; got " << queries.shape()
+        << "{(64,32),(128,32),(256,32),(64,64),(128,64)}; got " << queries.shape()
         << ", " << keys.shape() << ", " << values.shape() << ", "
         << selected_blocks.shape() << ".";
     throw std::invalid_argument(msg.str());

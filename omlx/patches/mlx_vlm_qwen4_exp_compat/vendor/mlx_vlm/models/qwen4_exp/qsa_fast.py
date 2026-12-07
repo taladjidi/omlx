@@ -1676,7 +1676,7 @@ def _native_sparse_gqa_attention(
             queries.shape[-1] ** -0.5,
             q_offset,
             key_tile=64,
-            dimension_tile=64,
+            dimension_tile=32,
         )
         if not _NATIVE_QSA_MAIN_PROVEN:
             # Prove the rebuilt extension and Metal pipeline before the lazy

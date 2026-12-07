@@ -78,7 +78,7 @@ def test_qwen4_sparse_gqa_route_forwards_compact_blocks_and_transposes(
             256**-0.5,
             10,
             64,
-            64,
+            32,
         )
     ]
 
@@ -150,7 +150,7 @@ def test_qwen4_prefill_restores_chronological_selected_order(monkeypatch):
 @pytest.mark.skipif(not _native_available(), reason="native Qwen4 GQA not built")
 @pytest.mark.parametrize(
     ("key_tile", "dimension_tile"),
-    [(64, 64), (128, 32), (256, 32)],
+    [(64, 32), (64, 64), (128, 32), (256, 32)],
 )
 @pytest.mark.parametrize("query_heads", [24, 16])
 def test_qwen4_sparse_gqa_native_matches_fp32_gather_reference(
@@ -245,7 +245,7 @@ def test_qwen4_sparse_gqa_native_masks_future_blocks_in_first_chunk():
         256**-0.5,
         0,
         key_tile=64,
-        dimension_tile=64,
+        dimension_tile=32,
     ).transpose(0, 2, 1, 3)
 
     visible = mx.arange(1, query_tokens + 1, dtype=mx.int32)[None]
