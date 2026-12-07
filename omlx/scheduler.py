@@ -10521,12 +10521,13 @@ class Scheduler:
             return None
 
     def _capture_finished_boundary_snapshot(
-        self, request: Request, cache: list[Any], finish_token: int
+        self, request: Request, cache: list[Any], finish_token: int | None
     ) -> None:
         """Preserve a verified terminal boundary after the generator drops its UID.
 
         The end qualifies on or off the block grid; a prefill tail below it
-        does not block it.
+        does not block it. ``finish_token`` is the unrecorded stop token, or
+        None when the finishing token was recorded in the output.
         """
         if getattr(request, "skip_cache_store", False):
             return
@@ -10552,8 +10553,12 @@ class Scheduler:
         ]
         if not offsets or any(offset != offsets[0] for offset in offsets):
             return
-        # Speculative decode can feed the stop token, which is not recorded.
-        stop_fed = offsets[0] == token_count + 1 == request.num_tokens + 1
+        # Speculative decode can feed the unrecorded stop token; after a recorded
+        # finishing token the extra position holds a later draft instead.
+        stop_fed = (
+            finish_token is not None
+            and offsets[0] == token_count + 1 == request.num_tokens + 1
+        )
         if offsets[0] != token_count + stop_fed:
             return
         token_count += stop_fed
@@ -13227,7 +13232,9 @@ class Scheduler:
         and must remain charged to a concurrent admission.
         """
         return bool(
-            self._pending_async_removes or self._deferred_clear_at is not None
+            self._pending_async_removes
+            or self._deferred_clear_at is not None
+            or self._finished_to_clean
         )
 
     def route_preflight_usage_is_stale(self) -> bool:
@@ -15111,7 +15118,13 @@ class Scheduler:
                             if extracted_cache:
                                 request._extracted_cache = extracted_cache
                                 request._model_cache_config = model_cache_config
-                                request.finish_capture = (raw_cache, response.token)
+                                request.finish_capture = (
+                                    raw_cache,
+                                    None
+                                    if request.num_output_tokens
+                                    > completion_tokens_before
+                                    else response.token,
+                                )
                                 logger.debug(
                                     f"Extracted {len(extracted_cache)} layer states "
                                     f"for request {request_id}"
@@ -15230,9 +15243,18 @@ class Scheduler:
             if request is not None and request.prompt_token_ids:
                 if self.block_aware_cache is not None:
                     if request.finish_capture is not None:
-                        self._capture_finished_boundary_snapshot(
-                            request, *request.finish_capture
-                        )
+                        try:
+                            self._capture_finished_boundary_snapshot(
+                                request, *request.finish_capture
+                            )
+                        except Exception as e:
+                            # The store then ends at the newest earlier snapshot.
+                            request.cache_stop_token = None
+                            logger.warning(
+                                "Failed to capture the terminal snapshot for %s: %s",
+                                request_id,
+                                e,
+                            )
                         request.finish_capture = None
                     # Internal probes (context benchmark) opt out of the
                     # completion-time store entirely — no boundary snapshot

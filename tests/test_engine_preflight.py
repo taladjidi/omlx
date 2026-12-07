@@ -287,6 +287,10 @@ def test_scheduler_route_preflight_cleanup_signal():
     scheduler._deferred_clear_at = None
     assert scheduler.has_pending_route_preflight_cleanup() is False
 
+    # A finished request's store waits for the next step.
+    scheduler._finished_to_clean.add("req-done")
+    assert scheduler.has_pending_route_preflight_cleanup() is True
+
 
 def test_scheduler_reports_stale_route_preflight_usage(monkeypatch):
     scheduler = _make_scheduler()
