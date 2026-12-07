@@ -25,6 +25,34 @@ class _Block:
     switch_mlp = _Switch()
 
 
+class _CountingCall:
+    def __init__(self, fn):
+        self.fn = fn
+        self.count = 0
+
+    def __call__(self, *args, **kwargs):
+        self.count += 1
+        return self.fn(*args, **kwargs)
+
+
+def _quantized_block(bits):
+    import mlx.nn as nn
+    from mlx_lm.models import qwen3_moe
+
+    args = types.SimpleNamespace(
+        hidden_size=128,
+        moe_intermediate_size=64,
+        num_experts=16,
+        num_experts_per_tok=8,
+        norm_topk_prob=True,
+    )
+    block = qwen3_moe.Qwen3MoeSparseMoeBlock(args)
+    block.set_dtype(mx.bfloat16)
+    nn.quantize(block, group_size=64, bits=bits)
+    block.eval()
+    return block
+
+
 @pytest.fixture(autouse=True)
 def _fresh_moe_patch(monkeypatch):
     import omlx.patches.qwen35_moe_weighted_sum as patch
@@ -201,8 +229,8 @@ def test_qwen3_moe_patch_matches_stock_and_skips_decode(monkeypatch, top_k):
 
 
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
-def test_quantized_experts_route_through_affine_blocks(monkeypatch):
-    import mlx.nn as nn
+@pytest.mark.parametrize("tokens", [64, 1024])
+def test_quantized_experts_route_through_affine_blocks(monkeypatch, tokens):
     from mlx_lm.models import qwen3_moe
 
     from omlx.custom_kernels.quant_matmul import fast
@@ -213,34 +241,63 @@ def test_quantized_experts_route_through_affine_blocks(monkeypatch):
     if not fast.has_symbol("affine_gather_qmm_blocks"):
         pytest.skip("affine_gather_qmm_blocks native kernel unavailable")
 
-    monkeypatch.setattr("omlx.patches.qwen35_moe_weighted_sum._MIN_TOKENS", 16)
-    args = types.SimpleNamespace(
-        hidden_size=128,
-        moe_intermediate_size=64,
-        num_experts=16,
-        num_experts_per_tok=8,
-        norm_topk_prob=True,
-    )
-    block = qwen3_moe.Qwen3MoeSparseMoeBlock(args)
-    block.set_dtype(mx.bfloat16)
-    nn.quantize(block, group_size=64, bits=4)
-    block.eval()
-    x = mx.random.normal((1, 64, 128)).astype(mx.bfloat16)
+    patch = "omlx.patches.qwen35_moe_weighted_sum"
+    monkeypatch.setattr(f"{patch}._MIN_TOKENS", 16)
+    monkeypatch.setattr(f"{patch}._nax_prefers_stock", lambda routes: False)
+    mx.random.seed(0)
+    block = _quantized_block(4)
+    x = mx.random.normal((1, tokens, 128)).astype(mx.bfloat16)
     y_ref = qwen3_moe.Qwen3MoeSparseMoeBlock.__call__(block, x)
     mx.eval(y_ref)
 
-    calls = {"count": 0}
-    orig_blocks = fast.affine_gather_qmm_blocks
-
-    def spy(*args, **kwargs):
-        calls["count"] += 1
-        return orig_blocks(*args, **kwargs)
-
+    spy = _CountingCall(fast.affine_gather_qmm_blocks)
     monkeypatch.setattr(fast, "affine_gather_qmm_blocks", spy)
     assert apply_qwen35_moe_weighted_sum_patch() is True
     y = block(x)
     mx.eval(y)
+    assert spy.count == 3
 
-    assert calls["count"] == 3
+    monkeypatch.setattr(
+        f"{patch}._affine_block_plan", lambda projections, x_sorted, idx: None
+    )
+    y_stock_route = block(x)
+    mx.eval(y_stock_route)
+    assert spy.count == 3
+    assert mx.array_equal(y, y_stock_route).item()
+
     diff = mx.abs(y.astype(mx.float32) - y_ref.astype(mx.float32))
     assert mx.max(diff).item() <= 2e-2
+
+
+def _run_block_expecting_no_affine_blocks(monkeypatch, bits, nax_prefers_stock):
+    from omlx.custom_kernels.quant_matmul import fast
+    from omlx.patches.qwen35_moe_weighted_sum import (
+        apply_qwen35_moe_weighted_sum_patch,
+    )
+
+    if not fast.has_symbol("affine_gather_qmm_blocks"):
+        pytest.skip("affine_gather_qmm_blocks native kernel unavailable")
+
+    patch = "omlx.patches.qwen35_moe_weighted_sum"
+    monkeypatch.setattr(f"{patch}._MIN_TOKENS", 16)
+    monkeypatch.setattr(
+        f"{patch}._nax_prefers_stock", lambda routes: nax_prefers_stock
+    )
+    mx.random.seed(0)
+    block = _quantized_block(bits)
+    x = mx.random.normal((1, 64, 128)).astype(mx.bfloat16)
+    spy = _CountingCall(fast.affine_gather_qmm_blocks)
+    monkeypatch.setattr(fast, "affine_gather_qmm_blocks", spy)
+    assert apply_qwen35_moe_weighted_sum_patch() is True
+    mx.eval(block(x))
+    assert spy.count == 0
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+def test_affine_blocks_skipped_when_nax_prefers_stock(monkeypatch):
+    _run_block_expecting_no_affine_blocks(monkeypatch, 4, True)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal is required")
+def test_affine_blocks_skipped_for_unmeasured_bits(monkeypatch):
+    _run_block_expecting_no_affine_blocks(monkeypatch, 8, False)
