@@ -1159,15 +1159,17 @@ def qwen4_decode_step_fused(
 # The decode step above for every row of a batched one-token decode: grid z
 # is (row, value head); each threadgroup rebinds the kernel's buffers to its
 # row and runs the one-row source verbatim, so row r's outputs and next
-# states are bit-identical to a B1 decode step of that row alone.
+# states are bit-identical to a B1 decode step of that row alone. The row's
+# qkv, z, b and a are read in place from the in-projection output row
+# [qkv | z | b | a], so no slice of it is copied.
 _QWEN4_BATCH_DECODE_STEP_SOURCE = (
     """
     const uint batch_row = threadgroup_position_in_grid.z / uint(HV);
     const uint head_in_row = threadgroup_position_in_grid.z % uint(HV);
-    const auto qkv_row = qkv + batch_row * uint(C);
-    const auto z_row = z + batch_row * uint(HV) * uint(DV);
-    const auto b_row = b_in + batch_row * uint(HV);
-    const auto a_row = a_in + batch_row * uint(HV);
+    const auto qkv_row = proj + batch_row * (uint(C) + uint(HV) * uint(DV) + 2 * uint(HV));
+    const auto z_row = qkv_row + uint(C);
+    const auto b_row = z_row + uint(HV) * uint(DV);
+    const auto a_row = b_row + uint(HV);
     const auto conv_state_row = conv_state + batch_row * 3 * uint(C);
     const auto state_in_row = state_in + batch_row * uint(HV) * uint(DV) * uint(DK);
     const auto conv_out_row = conv_out + batch_row * 3 * uint(C);
@@ -1193,39 +1195,40 @@ _QWEN4_BATCH_DECODE_STEP_KERNEL = None
 
 
 def qwen4_batch_decode_step_fused(
-    qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps,
+    proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps,
     hk, hv, dk, dv,
 ):
-    """``qwen4_decode_step_fused`` for each of B rows ([B, 1, ...] inputs and
-    [B, ...] states) in one launch."""
+    """``qwen4_decode_step_fused`` for each of B rows ([B, ...] states) in one
+    launch. ``proj`` [B, 1, C + hv*dv + 2*hv] is each row's qkv, z, b and a
+    side by side (the in-projection output)."""
     global _QWEN4_BATCH_DECODE_STEP_KERNEL
     if _QWEN4_BATCH_DECODE_STEP_KERNEL is None:
         _QWEN4_BATCH_DECODE_STEP_KERNEL = mx.fast.metal_kernel(
             name="omlx_qwen4_gdn_batch_decode_step",
             input_names=[
-                "qkv", "z", "b_in", "a_in", "conv_state", "conv_w", "q_scale",
+                "proj", "conv_state", "conv_w", "q_scale",
                 "A_log", "dt_bias", "state_in", "norm_w", "eps",
             ],
             output_names=["conv_out", "state_out", "out"],
             header=_QWEN4_DECODE_HEADER,
             source=_QWEN4_BATCH_DECODE_STEP_SOURCE,
         )
-    batch = qkv.shape[0]
+    batch = proj.shape[0]
     rows = dv // 8
     return _QWEN4_BATCH_DECODE_STEP_KERNEL(
-        inputs=[qkv, z, b, a, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
+        inputs=[proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
         template=[
-            ("T", qkv.dtype),
+            ("T", proj.dtype),
             ("HK", hk),
             ("HV", hv),
             ("DK", dk),
             ("DV", dv),
-            ("C", int(qkv.shape[-1])),
+            ("C", int(proj.shape[-1]) - hv * dv - 2 * hv),
         ],
         grid=(32, rows, hv * batch),
         threadgroup=(32, rows, 1),
         output_shapes=[conv_state.shape, state.shape, (batch, 1, hv * dv)],
-        output_dtypes=[qkv.dtype, state.dtype, qkv.dtype],
+        output_dtypes=[proj.dtype, state.dtype, proj.dtype],
     )
 
 
@@ -1849,10 +1852,7 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
     rows = inputs.shape[0]
     verify = _qwen4_verify_plan(module) if rows <= _QWEN4_BATCH_ROW_EXACT_ROWS else None
     if verify is not None:
-        c_dim = 2 * hk * dk + hv * dv
         proj = verify[0](inputs.reshape(1, rows, -1)).reshape(rows, 1, -1)
-        split = [c_dim, c_dim + hv * dv, c_dim + hv * dv + hv]
-        mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     elif fused is not None:
         weights, w_scales, w_biases, split, group_size, bits, mode = fused
         if mode == "dense":
@@ -1862,11 +1862,10 @@ def _qwen4_batch_decode(module, plan, inputs, cache):
                 inputs, weights, scales=w_scales, biases=w_biases, transpose=True,
                 group_size=group_size, bits=bits, mode=mode,
             )
-        mixed_qkv, z, b, a = mx.split(proj, split, axis=-1)
     else:
-        mixed_qkv, z, b, a = (linear(inputs) for linear in projections)
+        proj = mx.concatenate([linear(inputs) for linear in projections], axis=-1)
     conv_state, state, gated = qwen4_batch_decode_step_fused(
-        mixed_qkv, z, b, a, cache[0], conv_w, q_scale, A_log, dt_bias, cache[1], norm_w,
+        proj, cache[0], conv_w, q_scale, A_log, dt_bias, cache[1], norm_w,
         eps, hk, hv, dk, dv,
     )
     if verify is not None:

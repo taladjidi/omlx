@@ -1664,8 +1664,9 @@ def test_qwen4_batched_decode_step_equals_one_row_steps(rows):
     conv_state = (mx.random.normal((rows, 3, C)) * 0.5).astype(mx.bfloat16)
     state = mx.random.normal((rows, HV, DV, DK)) * 0.1
     operands = (conv_w, q_scale, A_log, dt_bias)
+    proj = mx.concatenate([qkv, z, b, a], axis=-1)
     conv_out, state_out, out = prework_mod.qwen4_batch_decode_step_fused(
-        qkv, z, b, a, conv_state, *operands, state, norm_w, eps, HK, HV, DK, DV
+        proj, conv_state, *operands, state, norm_w, eps, HK, HV, DK, DV
     )
     for r in range(rows):
         row = slice(r, r + 1)
