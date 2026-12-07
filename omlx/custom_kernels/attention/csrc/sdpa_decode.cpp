@@ -83,6 +83,46 @@ bool kv_layout_ok(const array& arr) {
   return (strides[0] == strides[1] * shape[1]);
 }
 
+// Whether a decode over N keys takes the split-K kernels, and their split.
+// sdpa_decode_rows reuses both per row, so they must stay the single source.
+bool decode_use_2pass(char devc, bool gqa, int N) {
+  if (devc == 'd') {
+    return gqa ? (N >= 1024) : (N >= 32768);
+  }
+  return (devc == 's' && N >= 1024) || (gqa && N >= 4096);
+}
+
+int decode_2pass_blocks(char devc, int N, int n_simds) {
+  int blocks;
+  if (devc == 's') {
+    blocks = 64;
+    if (N > 1024 && n_simds > 4) {
+      if (N <= 8192) {
+        blocks = 128;
+      } else if (N <= 32768) {
+        blocks = 256;
+      } else if (N <= 65536) {
+        blocks = 512;
+      } else {
+        blocks = 1024;
+      }
+    }
+  } else if (devc == 'd') {
+    // Split the KV sequence so that each threadgroup processes a contiguous
+    // chunk of ~256 keys, while keeping at least 32-64 blocks for parallelism
+    // and capping at 256 to bound the partials traffic. Tuned on M3 Ultra.
+    int b = (((N + 255) / 256 + 31) / 32) * 32;
+    blocks = std::min(256, std::max(N >= 4096 ? 64 : 32, b));
+  } else {
+    if (n_simds >= 4) {
+      blocks = 64;
+    } else {
+      blocks = 32;
+    }
+  }
+  return blocks;
+}
+
 void sdpa_decode_1pass(
     const Stream& s,
     metal::Device& d,
@@ -180,7 +220,9 @@ void sdpa_decode_2pass(
     float scale,
     bool do_causal,
     const std::optional<array>& mask,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::vector<int>& lengths,
+    const std::optional<array>& row_tokens) {
   std::string kname;
   kname.reserve(64);
   concatenate(
@@ -196,34 +238,10 @@ void sdpa_decode_2pass(
   int n_simds = gqa_factor * q.shape(2);
 
   char devc = d.get_architecture().back();
-  int N = k.shape(2);
-  int blocks;
-  if (devc == 's') {
-    blocks = 64;
-    if (N > 1024 && n_simds > 4) {
-      if (N <= 8192) {
-        blocks = 128;
-      } else if (N <= 32768) {
-        blocks = 256;
-      } else if (N <= 65536) {
-        blocks = 512;
-      } else {
-        blocks = 1024;
-      }
-    }
-  } else if (devc == 'd') {
-    // Split the KV sequence so that each threadgroup processes a contiguous
-    // chunk of ~256 keys, while keeping at least 32-64 blocks for parallelism
-    // and capping at 256 to bound the partials traffic. Tuned on M3 Ultra.
-    int b = (((N + 255) / 256 + 31) / 32) * 32;
-    blocks = std::min(256, std::max(N >= 4096 ? 64 : 32, b));
-  } else {
-    if (n_simds >= 4) {
-      blocks = 64;
-    } else {
-      blocks = 32;
-    }
-  }
+  // With per-row lengths every row has the split its own decode would use
+  // (sdpa_decode_rows_supported requires one split for all rows).
+  int N = lengths.empty() ? k.shape(2) : lengths[0];
+  int blocks = decode_2pass_blocks(devc, N, n_simds);
 
   size_t k_head_stride = k.shape(1) == 1 ? k.strides(0) : k.strides(1);
   size_t k_seq_stride = k.strides()[2];
@@ -256,6 +274,7 @@ void sdpa_decode_2pass(
   bool float_mask = has_mask && !bool_mask;
   bool query_transposed = !q.flags().row_contiguous;
   bool has_sinks = sinks.has_value();
+  bool has_rows = !lengths.empty();
   metal::MTLFCList func_consts = {
       {&has_mask, MTL::DataType::DataTypeBool, 20},
       {&query_transposed, MTL::DataType::DataTypeBool, 21},
@@ -264,6 +283,7 @@ void sdpa_decode_2pass(
       {&float_mask, MTL::DataType::DataTypeBool, 24},
       {&has_sinks, MTL::DataType::DataTypeBool, 25},
       {&blocks, MTL::DataType::DataTypeInt, 26},
+      {&has_rows, MTL::DataType::DataTypeBool, 27},
   };
   std::string hash_name = kname;
   hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
@@ -271,6 +291,7 @@ void sdpa_decode_2pass(
   hash_name += do_causal ? "_c" : "_nc";
   hash_name += has_sinks ? "_sinks_" : "_nosinks_";
   hash_name += std::to_string(blocks);
+  hash_name += has_rows ? "_rows" : "";
 
   auto kernel = d.get_kernel(kname, lib, hash_name, func_consts);
   compute_encoder.set_compute_pipeline_state(kernel);
@@ -300,6 +321,12 @@ void sdpa_decode_2pass(
   }
   if (has_sinks) {
     compute_encoder.set_input_array(*sinks, 18);
+  }
+  if (has_rows) {
+    int row_stride = (*row_tokens).shape(1);
+    compute_encoder.set_vector_bytes(lengths, 19);
+    compute_encoder.set_input_array(*row_tokens, 20);
+    compute_encoder.set_bytes(row_stride, 21);
   }
 
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
@@ -351,7 +378,10 @@ class SdpaDecodePrimitive : public Primitive {
 
     std::optional<array> sinks = std::nullopt;
     std::optional<array> mask = std::nullopt;
-    if (has_sinks_) {
+    std::optional<array> row_tokens = std::nullopt;
+    if (!lengths_.empty()) {
+      row_tokens = inputs[3];
+    } else if (has_sinks_) {
       sinks = inputs[3];
       if (inputs.size() > 4) {
         mask = inputs[4];
@@ -364,7 +394,8 @@ class SdpaDecodePrimitive : public Primitive {
         (mask && !(*mask).flags().row_contiguous &&
          !(q.shape(0) == 1 || q.shape(1) == 1 ||
            (*mask).strides(0) == (*mask).strides(1) * (*mask).shape(1))) ||
-        (sinks && (*sinks).strides(-1) != 1)) {
+        (sinks && (*sinks).strides(-1) != 1) ||
+        (row_tokens && !(*row_tokens).flags().row_contiguous)) {
       throw std::runtime_error(
           "[attention.sdpa_decode] realized input layout is not "
           "compatible with the vectorized decode kernels; use "
@@ -376,19 +407,30 @@ class SdpaDecodePrimitive : public Primitive {
     bool do_causal = do_causal_ && q.shape(2) > 1;
     char devc = d.get_architecture().back();
     bool gqa = k.shape(1) < q.shape(1);
-    bool use_2pass;
-    if (devc == 'd') {
-      use_2pass = gqa ? (k.shape(2) >= 1024) : (k.shape(2) >= 32768);
-    } else {
-      use_2pass =
-          (devc == 's' && k.shape(2) >= 1024) || (gqa && k.shape(2) >= 4096);
+    bool use_2pass = decode_use_2pass(
+        devc, gqa, lengths_.empty() ? k.shape(2) : lengths_[0]);
+    if (!lengths_.empty() && !use_2pass) {
+      throw std::runtime_error(
+          "[attention.sdpa_decode_rows] row lengths need the split-K kernels.");
     }
 
     auto lib = d.get_library(
         "omlx_attention_kernels", binary_dir());
     if (use_2pass) {
       sdpa_decode_2pass(
-          s, d, lib, q, k, v, o, scale_, do_causal, mask, sinks);
+          s,
+          d,
+          lib,
+          q,
+          k,
+          v,
+          o,
+          scale_,
+          do_causal,
+          mask,
+          sinks,
+          lengths_,
+          row_tokens);
     } else {
       sdpa_decode_1pass(s, d, lib, q, k, v, o, scale_, do_causal, mask, sinks);
     }
@@ -399,10 +441,11 @@ class SdpaDecodePrimitive : public Primitive {
   bool is_equivalent(const Primitive& other) const override {
     const auto& rhs = static_cast<const SdpaDecodePrimitive&>(other);
     return scale_ == rhs.scale_ && do_causal_ == rhs.do_causal_ &&
-        has_sinks_ == rhs.has_sinks_;
+        has_sinks_ == rhs.has_sinks_ && lengths_ == rhs.lengths_;
   }
 
   bool has_sinks_ = false;
+  std::vector<int> lengths_;
 
  private:
   float scale_;
@@ -411,10 +454,14 @@ class SdpaDecodePrimitive : public Primitive {
 
 } // namespace
 
-bool sdpa_decode_supported(
+namespace {
+
+// Shapes and dtypes the decode kernels take, K/V with batch kv_batch.
+bool decode_shapes_ok(
     const mx::array& q,
     const mx::array& k,
     const mx::array& v,
+    int kv_batch,
     mx::StreamOrDevice s_) {
   auto s = to_stream(s_);
   if (s.device == Device::cpu) {
@@ -444,7 +491,7 @@ bool sdpa_decode_supported(
   if (qL < 1 || qL > 8 || qL > kL) {
     return false;
   }
-  if (k.shape(0) != q.shape(0) || v.shape(0) != q.shape(0) ||
+  if (k.shape(0) != kv_batch || v.shape(0) != kv_batch ||
       v.shape(1) != k.shape(1) || v.shape(2) != kL) {
     return false;
   }
@@ -453,6 +500,16 @@ bool sdpa_decode_supported(
     return false;
   }
   return true;
+}
+
+} // namespace
+
+bool sdpa_decode_supported(
+    const mx::array& q,
+    const mx::array& k,
+    const mx::array& v,
+    mx::StreamOrDevice s_) {
+  return decode_shapes_ok(q, k, v, q.shape(0), s_);
 }
 
 mx::array sdpa_decode(
@@ -482,6 +539,58 @@ mx::array sdpa_decode(
   Shape out_shape{q.shape(0), q.shape(1), q.shape(2), v.shape(-1)};
   return array(
       std::move(out_shape), q.dtype(), std::move(primitive), std::move(inputs));
+}
+
+bool sdpa_decode_rows_supported(
+    const mx::array& q,
+    const mx::array& k,
+    const mx::array& v,
+    const mx::array& tokens,
+    const std::vector<int>& lengths,
+    mx::StreamOrDevice s_) {
+  if (!decode_shapes_ok(q, k, v, 1, s_) || q.shape(2) != 1 ||
+      tokens.ndim() != 2 || tokens.dtype() != int32 ||
+      tokens.shape(0) != q.shape(0) || int(lengths.size()) != q.shape(0)) {
+    return false;
+  }
+  auto s = to_stream(s_);
+  char devc = metal::device(s.device).get_architecture().back();
+  bool gqa = k.shape(1) < q.shape(1);
+  int n_simds = q.shape(1) / k.shape(1);
+  int blocks = decode_2pass_blocks(devc, lengths[0], n_simds);
+  for (int n : lengths) {
+    // shortcut: rows on the one-pass kernels are not supported; those GPUs
+    // keep one decode per row until the one-pass kernel takes rows too.
+    if (n < 1 || n > tokens.shape(1) || !decode_use_2pass(devc, gqa, n) ||
+        decode_2pass_blocks(devc, n, n_simds) != blocks) {
+      return false;
+    }
+  }
+  return true;
+}
+
+mx::array sdpa_decode_rows(
+    const mx::array& q,
+    const mx::array& k,
+    const mx::array& v,
+    const mx::array& tokens,
+    float scale,
+    const std::vector<int>& lengths,
+    mx::StreamOrDevice s_) {
+  if (!sdpa_decode_rows_supported(q, k, v, tokens, lengths, s_)) {
+    throw std::invalid_argument(
+        "[attention.sdpa_decode_rows] unsupported shapes, dtypes or row "
+        "lengths for the decode kernels.");
+  }
+  auto s = to_stream(s_);
+  auto primitive = std::make_shared<SdpaDecodePrimitive>(s, scale, false);
+  primitive->lengths_ = lengths;
+  Shape out_shape{q.shape(0), q.shape(1), q.shape(2), v.shape(-1)};
+  return array(
+      std::move(out_shape),
+      q.dtype(),
+      std::move(primitive),
+      {q, k, v, tokens});
 }
 
 } // namespace omlx::attention

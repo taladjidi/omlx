@@ -391,6 +391,44 @@ _DECODE_SELECT_TOKENS_EPILOGUE = r"""
     }
 """
 
+# Rows variant of the tokens kernel: threadgroup `row` selects for verify row
+# `row` of FP32 head scores [1, rows, H, max_blocks] (the grouped portable
+# scores) exactly as the one-row kernel does on that row's [1, 1, H, n] slice,
+# and writes its K * R + tail tokens into a row of width K * R + R - 1, the
+# rest zero (index 0 is always a valid key; sdpa_decode_rows never reads it).
+_DECODE_SELECT_ROWS_TOKENS_PROLOGUE = r"""
+    constexpr uint TG = 1024;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint key_tokens = uint(past_len[0]) + row + 1u;
+    const uint n = key_tokens / uint(R);
+    const uint tail = key_tokens - n * uint(R);
+    const uint max_blocks = uint(head_scores_shape[3]);
+    const float div = divisor[0];
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint decided[2];
+    threadgroup uint sg_counts[PER][TG / 32];
+    device int* out_row = tokens + size_t(row) * (uint(K) * uint(R) + uint(R) - 1u);
+
+    uint keys[PER];
+    for (uint j = 0; j < PER; ++j) {
+        const uint e = j * TG + tid;
+        keys[j] = e < n
+            ? qsa_order_key(qsa_decode_block_score(
+                  head_scores + size_t(row) * H * max_blocks, max_blocks, e, H, div))
+            : 0u;
+    }
+"""
+
+_DECODE_SELECT_ROWS_TOKENS_EPILOGUE = _DECODE_SELECT_TOKENS_EPILOGUE.replace(
+    "tokens[", "out_row["
+).replace("uint(tail_in[0])", "tail") + r"""
+    if (tid >= tail && tid < uint(R) - 1u) {
+        out_row[K * R + tid] = 0;
+    }
+"""
 
 _DECODE_SELECT_TAILS: dict[int, mx.array] = {}
 
@@ -681,6 +719,84 @@ def decode_block_selection_masks_rows(
             threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
             output_shapes=[(rows, past_len + rows)],
             output_dtypes=[mx.bool_],
+        )[0]
+        if signature not in _DECODE_SELECT_VALIDATED:
+            mx.eval(result)
+            _DECODE_SELECT_VALIDATED.add(signature)
+        return result
+    except Exception as error:
+        _DECODE_SELECT_FAILED[signature] = str(error)
+        return None
+
+
+def decode_block_selection_tokens_rows(
+    head_scores: mx.array,
+    *,
+    head_dim: int,
+    past_len: int,
+    compress_ratio: int,
+    block_topk: int,
+) -> mx.array | None:
+    """Selected tokens ``[rows, block_topk * ratio + ratio - 1]`` (int32) of
+    ``rows`` causal verify steps, from the grouped FP32 head scores
+    ``[1, rows, heads, (past_len + rows) // ratio]``, or None. Row ``r`` holds
+    what :func:`decode_block_selection_tokens` returns for its own key count
+    ``past_len + r + 1``, zero-padded."""
+    if _DECODE_SELECT_DISABLED:
+        return None
+    if (
+        head_scores.ndim != 4
+        or head_scores.shape[0] != 1
+        or head_scores.dtype != mx.float32
+        or compress_ratio <= 0
+    ):
+        return None
+    rows = int(head_scores.shape[1])
+    heads = int(head_scores.shape[2])
+    max_blocks = int(head_scores.shape[3])
+    need_blocks = (past_len + rows) // compress_ratio
+    if (
+        not 1 <= rows <= _DECODE_SELECT_MAX_ROWS
+        or not 0 < block_topk < (past_len + 1) // compress_ratio
+        or max_blocks != need_blocks
+    ):
+        return None
+    per_thread = _select_per_thread(need_blocks)
+    if per_thread is None:
+        return None
+    signature = ("tokens_rows", heads, block_topk, compress_ratio, per_thread)
+    if signature in _DECODE_SELECT_FAILED:
+        return None
+    try:
+        kernel = _DECODE_SELECT_KERNELS.get("tokens_rows")
+        if kernel is None:
+            kernel = mx.fast.metal_kernel(
+                name="omlx_qwen4_qsa_decode_select_tokens_rows",
+                input_names=["head_scores", "divisor", "past_len"],
+                output_names=["tokens"],
+                header=_DECODE_SELECT_HEADER,
+                source=_DECODE_SELECT_ROWS_TOKENS_PROLOGUE
+                + _DECODE_SELECT_RADIX_CORE
+                + _DECODE_SELECT_ROWS_TOKENS_EPILOGUE,
+                ensure_row_contiguous=True,
+            )
+            _DECODE_SELECT_KERNELS["tokens_rows"] = kernel
+        result = kernel(
+            inputs=[
+                head_scores,
+                _select_divisor(head_dim),
+                mx.array([past_len], dtype=mx.int32),
+            ],
+            template=[
+                ("H", heads),
+                ("K", block_topk),
+                ("R", compress_ratio),
+                ("PER", per_thread),
+            ],
+            grid=(_DECODE_SELECT_THREADS, rows, 1),
+            threadgroup=(_DECODE_SELECT_THREADS, 1, 1),
+            output_shapes=[(rows, block_topk * compress_ratio + compress_ratio - 1)],
+            output_dtypes=[mx.int32],
         )[0]
         if signature not in _DECODE_SELECT_VALIDATED:
             mx.eval(result)
@@ -1445,6 +1561,26 @@ def _portable_indexer_head_scores(
     ).reshape(batch, query_tokens, query_heads, pooled_keys.shape[1])
 
 
+def grouped_indexer_head_scores(
+    queries: mx.array,
+    pooled_keys: mx.array,
+    head_dim: int,
+) -> mx.array:
+    """:func:`_portable_indexer_head_scores` of a verify window, one GEMM per
+    four rows: the grouped product is tested bit-equal to per-row products
+    for windows of 2-4 rows (tests/test_qwen4_verify_attention_rows.py)."""
+
+    if queries.shape[1] <= 4:
+        return _portable_indexer_head_scores(queries, pooled_keys, head_dim)
+    return mx.concatenate(
+        [
+            _portable_indexer_head_scores(queries[:, r : r + 4], pooled_keys, head_dim)
+            for r in range(0, queries.shape[1], 4)
+        ],
+        axis=1,
+    )
+
+
 def _portable_indexer_scores(
     queries: mx.array,
     pooled_keys: mx.array,
@@ -1909,6 +2045,65 @@ def contiguous_causal_gathered_qsa_decode(
         head_dim**-0.5,
     )
     return output.transpose(0, 2, 1, 3)
+
+
+def gathered_qsa_decode_rows(
+    queries: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    head_scores: mx.array,
+    *,
+    past_len: int,
+    head_dim: int,
+    indexer_head_dim: int,
+    compress_ratio: int,
+    token_budget: int,
+) -> mx.array | None:
+    """Every row of a verify window through gathered QSA decode in one
+    selection and one native attention over the cache rows, or None.
+
+    ``queries`` ``[1, H, T, D]``; ``keys``/``values`` ``[1, Hk, past_len + T,
+    D]``; ``head_scores`` the grouped ``[1, T, heads, (past_len + T) //
+    ratio]``. Row ``r`` equals :func:`contiguous_causal_gathered_qsa_decode`
+    on its own ``past_len + r + 1`` keys bit for bit: the same selection,
+    the same key rows in the same order and the native decode's split for
+    that row's key count. Returns ``[1, T, H, D]``; None when the selection kernel or the
+    native rows attention does not apply (the caller keeps one decode per row).
+    """
+
+    block_budget = token_budget // compress_ratio
+    tokens = decode_block_selection_tokens_rows(
+        head_scores,
+        head_dim=indexer_head_dim,
+        past_len=past_len,
+        compress_ratio=compress_ratio,
+        block_topk=block_budget,
+    )
+    if tokens is None:
+        return None
+    rows = int(queries.shape[2])
+    try:
+        from omlx.custom_kernels.attention import fast
+
+        extension = getattr(fast, "_ext", None)
+        supported = getattr(extension, "sdpa_decode_rows_supported", None)
+        if not bool(getattr(fast, "NATIVE_AVAILABLE", False)) or supported is None:
+            return None
+        lengths = [
+            block_budget * compress_ratio + (past_len + r + 1) % compress_ratio
+            for r in range(rows)
+        ]
+        row_queries = mx.contiguous(queries.transpose(2, 1, 0, 3))
+        # The kernel reads each row's selected K/V rows in place in the cache.
+        if not supported(row_queries, keys, values, tokens, lengths):
+            return None
+        output = extension.sdpa_decode_rows(
+            row_queries, keys, values, tokens, head_dim**-0.5, lengths
+        )
+    except Exception:
+        # Probing is eager, before the native primitive enters the lazy graph.
+        return None
+    return output.reshape(1, rows, queries.shape[1], queries.shape[3])
 
 
 def contiguous_causal_gathered_qsa(
