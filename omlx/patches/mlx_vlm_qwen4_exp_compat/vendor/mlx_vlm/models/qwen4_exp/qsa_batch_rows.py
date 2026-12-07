@@ -6,7 +6,7 @@ query rows. Row ``(b, l)`` sees ``key_len`` tokens of its own sequence,
 scores their ``key_len // ratio`` completed pooled blocks, keeps the top
 ``block_topk`` blocks plus the incomplete tail and attends those tokens:
 
-* block scores: one simdgroup per pooled block reads each sequence's bf16
+* block scores: one simdgroup per (sequence, pooled block) reads the bf16
   block once and scores it for that sequence's rows and indexer heads in FP32
   (each lane sums its D/32 elements in order, then a fixed shuffle tree; heads
   reduce as the decode selection does: ReLU that keeps NaN, then a sum in head
@@ -15,8 +15,9 @@ scores their ``key_len // ratio`` completed pooled blocks, keeps the top
   selected tokens in increasing order, then its tail tokens.
 * attention: a threadgroup per (KV head, row, part) stages tiles of the
   selected K/V rows in threadgroup memory once for its grouped query heads and
-  runs an online softmax over its part of the list; a second launch combines
-  the parts in order.
+  runs an online softmax over its part of the list; each thread loads its
+  vec4 share of the next tile into registers while the current tile is
+  scored. A second launch combines the parts in order.
 
 This replaces the MLX block scoring, the two ``take_along_axis`` copies of
 every row's selected K/V and the masked SDPA of ``_gathered_batch``.
@@ -40,34 +41,34 @@ _TILE = 8  # tokens per staged K/V tile
 
 _SCORE_SOURCE = r"""
     // q: [B, H, L, D] strided, bank: [B, >= NMAX, D] strided, meta: [NMAX, blocks of each row].
+    // Simdgroup (b, j) scores sequence b's pooled block j for each of its L rows.
     const uint lane = thread_index_in_simdgroup;
     const uint NMAX = uint(meta[0]);
     const uint j = threadgroup_position_in_grid.x * SIMDS + simdgroup_index_in_threadgroup;
+    const int b = threadgroup_position_in_grid.y;
     if (j >= NMAX) return;
     constexpr int PER = D / 32;
     const float div = divisor[0];
-    for (int b = 0; b < B; ++b) {
-        float k[PER];
-        const device T* kp = bank + size_t(b) * bank_strides[0] + size_t(j) * bank_strides[1]
-            + lane * PER * bank_strides[2];
-        for (int t = 0; t < PER; ++t) k[t] = float(kp[t * bank_strides[2]]);
-        for (int l = 0; l < L; ++l) {
-            const int r = b * L + l;
-            if (j >= uint(meta[1 + r])) {
-                if (lane == 0) out[r * NMAX + j] = 0.0f;
-                continue;
-            }
-            float total = 0.0f;
-            for (int h = 0; h < H; ++h) {
-                const device Q* qp = q + size_t(b) * q_strides[0] + h * q_strides[1]
-                    + size_t(l) * q_strides[2] + lane * PER * q_strides[3];
-                float acc = 0.0f;
-                for (int t = 0; t < PER; ++t) acc = fma(float(qp[t * q_strides[3]]), k[t], acc);
-                for (ushort sn = 16; sn >= 1; sn >>= 1) acc += simd_shuffle_down(acc, sn);
-                total = (metal::isnan(acc) ? acc : (acc > 0.0f ? acc : 0.0f)) + total;
-            }
-            if (lane == 0) out[r * NMAX + j] = metal::precise::divide(total, div);
+    float k[PER];
+    const device T* kp = bank + size_t(b) * bank_strides[0] + size_t(j) * bank_strides[1]
+        + lane * PER * bank_strides[2];
+    for (int t = 0; t < PER; ++t) k[t] = float(kp[t * bank_strides[2]]);
+    for (int l = 0; l < L; ++l) {
+        const int r = b * L + l;
+        if (j >= uint(meta[1 + r])) {
+            if (lane == 0) out[r * NMAX + j] = 0.0f;
+            continue;
         }
+        float total = 0.0f;
+        for (int h = 0; h < H; ++h) {
+            const device Q* qp = q + size_t(b) * q_strides[0] + h * q_strides[1]
+                + size_t(l) * q_strides[2] + lane * PER * q_strides[3];
+            float acc = 0.0f;
+            for (int t = 0; t < PER; ++t) acc = fma(float(qp[t * q_strides[3]]), k[t], acc);
+            for (ushort sn = 16; sn >= 1; sn >>= 1) acc += simd_shuffle_down(acc, sn);
+            total = (metal::isnan(acc) ? acc : (acc > 0.0f ? acc : 0.0f)) + total;
+        }
+        if (lane == 0) out[r * NMAX + j] = metal::precise::divide(total, div);
     }
 """
 
@@ -106,10 +107,18 @@ def _select_source() -> str:
 _ATTEND_SOURCE = r"""
     // TG (kv head, row, part), 32 x GQA threads: simdgroup g is query head
     // kvh * GQA + g, lane owns D/32 dims. Row (b, l) reads its sequence's K/V
-    // from the left padding pads[b] on.
+    // from the left padding pads[b] on. K/V rows are contiguous along D (the
+    // cache bank's last axis): each thread stages vec<T, 4> chunks of the next
+    // tile in registers while the current tile is scored.
+    typedef vec<T, 4> T4;
     constexpr int PD = D / 32;
-    threadgroup T ks[TT * D];
-    threadgroup T vs[TT * D];
+    constexpr int NTH = 32 * GQA;
+    constexpr int CH = TT * D / 4;  // vec4 chunks of one tile of K (and of V)
+    constexpr int NV = (CH + NTH - 1) / NTH;  // chunks per thread
+    threadgroup T4 ks4[CH];
+    threadgroup T4 vs4[CH];
+    const threadgroup T* ks = (const threadgroup T*)ks4;
+    const threadgroup T* vs = (const threadgroup T*)vs4;
     const int kvh = threadgroup_position_in_grid.x;
     const int row = threadgroup_position_in_grid.y;
     const int part = threadgroup_position_in_grid.z;
@@ -117,7 +126,6 @@ _ATTEND_SOURCE = r"""
     const int g = simdgroup_index_in_threadgroup;
     const int lane = thread_index_in_simdgroup;
     const int tid = g * 32 + lane;
-    const int nthreads = 32 * GQA;
     const int head = kvh * GQA + g;
     const int count = counts[row];
     const int per_part = (count + PARTS - 1) / PARTS;
@@ -136,15 +144,34 @@ _ATTEND_SOURCE = r"""
         + long(pads[b]) * keys_strides[2];
     const device T* vbase = values + b * values_strides[0] + kvh * values_strides[1]
         + long(pads[b]) * values_strides[2];
+    T4 kr[NV], vr[NV];
+    for (int u = 0; u < NV; ++u) {
+        const int c = tid + u * NTH, j = c / (D / 4);
+        if (c < CH && t0 + j < t1) {
+            const long tok = tl[t0 + j];
+            kr[u] = *(const device T4*)(kbase + tok * keys_strides[2] + (c - j * (D / 4)) * 4);
+            vr[u] = *(const device T4*)(vbase + tok * values_strides[2] + (c - j * (D / 4)) * 4);
+        }
+    }
     for (int base = t0; base < t1; base += TT) {
         const int nt = min(TT, t1 - base);
-        for (int e = tid; e < nt * D; e += nthreads) {
-            const int j = e / D, d = e - j * D;
-            const long tok = tl[base + j];
-            ks[e] = kbase[tok * keys_strides[2] + d * keys_strides[3]];
-            vs[e] = vbase[tok * values_strides[2] + d * values_strides[3]];
+        for (int u = 0; u < NV; ++u) {
+            const int c = tid + u * NTH;
+            if (c < CH && c / (D / 4) < nt) {
+                ks4[c] = kr[u];
+                vs4[c] = vr[u];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int next = base + TT;
+        for (int u = 0; u < NV; ++u) {
+            const int c = tid + u * NTH, j = c / (D / 4);
+            if (c < CH && next + j < t1) {
+                const long tok = tl[next + j];
+                kr[u] = *(const device T4*)(kbase + tok * keys_strides[2] + (c - j * (D / 4)) * 4);
+                vr[u] = *(const device T4*)(vbase + tok * values_strides[2] + (c - j * (D / 4)) * 4);
+            }
+        }
         float scs[TT];
         float cm = m;
         for (int j = 0; j < nt; ++j) {
@@ -263,13 +290,12 @@ def batched_rows_attention(
         template=[
             ("T", pooled.dtype),
             ("Q", index_queries.dtype),
-            ("B", batch),
             ("L", length),
             ("H", index_heads),
             ("D", index_dim),
             ("SIMDS", _SCORE_SIMDS),
         ],
-        grid=(32 * _SCORE_SIMDS * (-(-nmax // _SCORE_SIMDS)), 1, 1),
+        grid=(32 * _SCORE_SIMDS * (-(-nmax // _SCORE_SIMDS)), batch, 1),
         threadgroup=(32 * _SCORE_SIMDS, 1, 1),
         output_shapes=[(rows, nmax)],
         output_dtypes=[mx.float32],
