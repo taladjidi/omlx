@@ -1527,8 +1527,25 @@ class TestSchedulerAddRequest:
             extra_key_ranges=None,
             hot_cache_write_back=False,
             _store_tail_terminal=False,
-            keep_resident=True,
+            keep_resident=False,
         )
+        scheduler.block_aware_cache.trim_resident_prefixes.assert_not_called()
+
+        # Guard on: residents keep the soft limit minus usage and one chunk.
+        scheduler._prefill_memory_guard = True
+        scheduler._memory_limit_bytes = 10
+        scheduler.block_aware_cache.trim_resident_prefixes.return_value = 5
+        with patch("omlx.scheduler._safe_sync_stream"), patch.object(
+            scheduler, "_current_usage_bytes", return_value=4
+        ), patch.object(scheduler, "_admission_transient_bound", return_value=3.0):
+            scheduler._async_store_cache_worker(
+                "req-store", [1, 2, 3, 4], [], None, None, None, None, None
+            )
+        assert scheduler.block_aware_cache.store_cache.call_args.kwargs[
+            "keep_resident"
+        ]
+        scheduler.block_aware_cache.trim_resident_prefixes.assert_called_once_with(3)
+        assert scheduler._pending_pressure_clear
 
     def test_async_store_cache_worker_propagates_failure_and_cleans_partial_state(
         self, mock_model, mock_tokenizer

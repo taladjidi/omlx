@@ -124,10 +124,6 @@ _BACKFILL_CHECKED_MAX_ENTRIES = 4096
 # hash as the backbone block and are dropped with that block/hash lifecycle.
 _MTP_PREFIX_SNAPSHOT_MAX_ENTRIES = 4
 
-# A finished request's own KV stays resident for its conversation's next step:
-# one entry per agent at up to six parallel agents (20 KiB/token + 61 MiB of
-# GDN state each on Qwen4-35B-A3B). SSD keeps every entry durable.
-_RESIDENT_PREFIX_MAX_ENTRIES = 6
 # Attention caches whose serialized state is cut to the stored tokens on axis 2.
 _RESIDENT_SEQUENCE_CACHE_TYPES = ("KVCache", "QSAKVCache")
 
@@ -259,6 +255,7 @@ class _ResidentPrefix:
     block_hashes: list[bytes]
     layer_cache_types: list[str]
     layers: list[dict[str, Any]]
+    nbytes: int
 
 
 class BlockAwarePrefixCache(CacheManager):
@@ -5631,6 +5628,12 @@ class BlockAwarePrefixCache(CacheManager):
             block_hashes=[block.block_hash for block in blocks],
             layer_cache_types=names,
             layers=list(cache_data),
+            nbytes=sum(
+                a.nbytes
+                for layer in cache_data
+                for a in layer["state"]
+                if a is not None
+            ),
         )
         with self._resident_prefix_lock:
             # An entry this chain extends belongs to the same conversation.
@@ -5638,8 +5641,18 @@ class BlockAwarePrefixCache(CacheManager):
                 if len(old.tokens) <= n and tokens[: len(old.tokens)] == old.tokens:
                     del self._resident_prefixes[tip]
             self._resident_prefixes[entry.block_hashes[-1]] = entry
-            while len(self._resident_prefixes) > _RESIDENT_PREFIX_MAX_ENTRIES:
-                self._resident_prefixes.popitem(last=False)
+
+    def trim_resident_prefixes(self, headroom: int) -> int:
+        """Drop the oldest resident chains until they fit in ``headroom`` bytes.
+
+        The newest chain is dropped last, so one that cannot fit is not kept.
+        Returns the bytes dropped.
+        """
+        freed = 0
+        with self._resident_prefix_lock:
+            while self._resident_prefixes and headroom + freed < 0:
+                freed += self._resident_prefixes.popitem(last=False)[1].nbytes
+        return freed
 
     def _match_resident_prefix(
         self,
